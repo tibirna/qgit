@@ -324,9 +324,19 @@ public:
 	const ShaString sha() const { return ShaString(ba.constData() + shaStart); }
 	const QString shortHash(int len) const { return midSha(shaStart, len); }
 	const QString committer() const { setup(); return mid(comStart, autStart - comStart - 1); }
-	const QString author() const { setup(); return mid(autStart, autDateStart - autStart - 1); }
+	const QString author() const {
+		setup();
+		if (aut.isNull())
+			aut = mid(autStart, autDateStart - autStart - 1);
+		return aut;
+	}
 	const QString authorDate() const { setup(); return mid(autDateStart, 10); }
-	const QString shortLog() const { setup(); return mid(sLogStart, sLogLen); }
+	const QString shortLog() const {
+		setup();
+		if (sLog.isNull())
+			sLog = mid(sLogStart, sLogLen);
+		return sLog;
+	}
 	const QString longLog() const { setup(); return mid(lLogStart, lLogLen); }
 	const QString diff() const { setup(); return mid(diffStart, diffLen); }
 
@@ -349,6 +359,7 @@ private:
 	mutable int parentsCnt, shaStart, comStart, autStart, autDateStart;
 	mutable int sLogStart, sLogLen, lLogStart, lLogLen, diffStart, diffLen;
 	mutable bool indexed;
+	mutable QString sLog, aut;
 public:
 	bool isDiffCache, isApplied, isUnApplied; // put here to optimize padding
 };
