@@ -139,6 +139,7 @@ protected:
 private:
 	bool isMatch(int row) const;
 	bool isMatch(SCRef sha) const;
+	bool isMatch(const Rev* r) const;
 
 	Domain* d;
 	Git* git;
@@ -148,6 +149,7 @@ private:
 #else
 	QRegExp filter;
 #endif
+	QString filterString;
 	int colNum;
 	ShaSet shaSet;
 };

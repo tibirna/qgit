@@ -304,6 +304,9 @@ public:
 	}
 };
 
+class QRegularExpression;
+class QRegExp;
+
 class Rev {
 	// prevent implicit C++ compiler defaults
 	Rev();

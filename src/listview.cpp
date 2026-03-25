@@ -1285,17 +1285,14 @@ ListViewProxy::ListViewProxy(QObject* p, Domain * dm, Git * g) : QSortFilterProx
 	setDynamicSortFilter(false);
 }
 
-bool ListViewProxy::isMatch(SCRef sha) const {
+bool ListViewProxy::isMatch(const Rev* r) const {
+
+	if (!r)
+		return false;
 
 	if (colNum == SHA_MAP_COL)
-		// in this case shaMap contains all good sha to search for
-		return shaSet.contains(sha);
+		return shaSet.contains(r->sha());
 
-	const Rev* r = git->revLookup(sha);
-	if (!r) {
-		dbp("ASSERT in ListViewFilter::isMatch, sha <%1> not found", sha);
-		return false;
-	}
 	QString target;
 	if (colNum == LOG_COL)
 		target = r->shortLog();
@@ -1304,21 +1301,29 @@ bool ListViewProxy::isMatch(SCRef sha) const {
 	else if (colNum == LOG_MSG_COL)
 		target = r->longLog();
 	else if (colNum == COMMIT_COL)
-		target = sha;
+		target = r->sha();
 
-	// wildcard search, case insensitive
+	if (!filterString.contains('*') && !filterString.contains('?'))
+		return target.contains(filterString, Qt::CaseInsensitive);
+
 	return (target.contains(filter));
+}
+
+bool ListViewProxy::isMatch(SCRef sha) const {
+
+	return isMatch(git->revLookup(sha));
 }
 
 bool ListViewProxy::isMatch(int source_row) const {
 
 	FileHistory* fh = d->model();
-	if (fh->rowCount() <= source_row) // FIXME required to avoid an ASSERT in d->isMatch()
+	const Rev* r = fh->revAt(source_row);
+	if (!r)
 		return false;
 
 	bool extFilter = (colNum == -1);
-	return ((!extFilter && isMatch(fh->sha(source_row)))
-	      ||( extFilter && d->isMatch(fh->sha(source_row))));
+	return ((!extFilter && isMatch(r))
+	      ||( extFilter && d->isMatch(r->sha())));
 }
 
 bool ListViewProxy::isHighlighted(int row) const {
@@ -1340,6 +1345,7 @@ int ListViewProxy::setFilter(bool isOn, bool h, SCRef fl, int cn, ShaSet* s) {
 #else
 	filter = QRegExp(fl, Qt::CaseInsensitive, QRegExp::Wildcard);
 #endif
+	filterString = fl;
 	colNum = cn;
 	if (s)
 		shaSet = *s;
