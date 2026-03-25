@@ -26,6 +26,7 @@ public:
   ~FileHistory();
   void clear(bool complete = true);
   const QString sha(int row) const;
+  const Rev* revAt(int row) const;
   int row(SCRef sha) const;
   const QStringList fileNames() const { return fNames; }
   void resetFileNames(SCRef fn);
