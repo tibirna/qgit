@@ -22,19 +22,30 @@
 #define AT_BTM 2
 
 SmartLabel::SmartLabel(const QString& text, QWidget* par) : QLabel(text, par) {
-	this->setStyleSheet("SmartLabel { border: 1px solid LightGray;"
-	                                 "padding: 0px 2px 2px 2px; }");
+	setTextFormat(Qt::RichText);
+	// use slightly larger values on the right and bottom to keep the
+	// chevron and text visually centered inside the label.
+	setContentsMargins(4, 2, 6, 4);
+
+	// make sure the text is always antialiased
+	QFont f(font());
+	f.setStyleStrategy(QFont::PreferAntialias);
+	setFont(f);
 }
 
 void SmartLabel::paintEvent(QPaintEvent* event) {
 	// our QPainter must be destroyed before QLabel's paintEvent is called
 	{
 		QPainter painter(this);
-		QColor backgroundColor = Qt::white;
+		painter.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
 
-		// give label a semi-transparent background
-		backgroundColor.setAlpha(200);
-		painter.fillRect(this->rect(), backgroundColor);
+		// Use the active palette, so the labels stay readable with dark themes.
+		QColor backgroundColor(palette().color(QPalette::Base));
+		backgroundColor.setAlpha(210);
+
+		painter.setPen(palette().color(QPalette::Mid));
+		painter.setBrush(backgroundColor);
+		painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 3, 3);
 	}
 
 	// let QLabel do the rest
@@ -68,12 +79,13 @@ SmartBrowse::SmartBrowse(RevsView* par) : QObject(par) {
 	wheelCnt = 0;
 	lablesEnabled = QGit::testFlag(QGit::SMART_LBL_F);
 
-	QString txt("<p><img src=\":/icons/resources/%1\"> %2 %3</p>");
-	QString link("<a href=\"%1\">%2</a>");
-	QString linkUp(link.arg(QString::number(GO_UP), "Up"));
-	QString linkDown(link.arg(QString::number(GO_DOWN), "Down"));
-	QString linkLog(link.arg(QString::number(GO_LOG), "Log"));
-	QString linkDiff(link.arg(QString::number(GO_DIFF), "Diff"));
+	QString txt("<p style=\"margin:0;\"><img src=\":/icons/resources/%1\" style=\"vertical-align:middle\"> %2 %3</p>");
+	QString link("<a href=\"%1\" style=\"color:%2\">%3</a>");
+	QString linkColor(qApp->palette().color(QPalette::Link).name());
+	QString linkUp(link.arg(QString::number(GO_UP), linkColor, "Up"));
+	QString linkDown(link.arg(QString::number(GO_DOWN), linkColor, "Down"));
+	QString linkLog(link.arg(QString::number(GO_LOG), linkColor, "Log"));
+	QString linkDiff(link.arg(QString::number(GO_DIFF), linkColor, "Diff"));
 
 	QTextEdit* log = static_cast<QTextEdit*>(rv->tab()->textBrowserDesc);
 	QTextEdit* diff = static_cast<QTextEdit*>(rv->tab()->textEditDiff);
@@ -83,8 +95,17 @@ SmartBrowse::SmartBrowse(RevsView* par) : QObject(par) {
 	diffTopLbl = new SmartLabel(txt.arg("go-up.svg", linkLog, linkUp), diff);
 	diffBottomLbl = new SmartLabel(txt.arg("go-down.svg", linkUp, linkDown), diff);
 
-	diffTopLbl->setFont(qApp->font());    // override parent's font to
-	diffBottomLbl->setFont(qApp->font()); // avoid QGit::TYPE_WRITER_FONT
+	// Use the standard font in the diff pane (avoid QGit::TYPE_WRITER_FONT)
+	// and make sure all labels are rendered with antialiasing enabled.
+	QFont logFont(log->font());
+	logFont.setStyleStrategy(QFont::PreferAntialias);
+	logTopLbl->setFont(logFont);
+	logBottomLbl->setFont(logFont);
+
+	QFont diffFont(qApp->font());
+	diffFont.setStyleStrategy(QFont::PreferAntialias);
+	diffTopLbl->setFont(diffFont);
+	diffBottomLbl->setFont(diffFont);
 
 	setVisible(false);
 
@@ -166,16 +187,14 @@ int SmartBrowse::visibilityFlags(bool* isDiff) {
 
 void SmartBrowse::updateVisibility() {
 
-	bool isDiff;
-	int flags = visibilityFlags(&isDiff);
-
-	if (isDiff) {
-		diffTopLbl->setVisible(flags & AT_TOP);
-		diffBottomLbl->setVisible(flags & AT_BTM);
-	} else {
-		logTopLbl->setVisible(flags & AT_TOP);
-		logBottomLbl->setVisible(flags & AT_BTM);
+	// Keep the labels floating over the current text view at all times, not
+	// only when the view is scrolled to one of its boundaries.
+	QTextEdit* te = curTextEdit();
+	if (!te) {
+		setVisible(false);
+		return;
 	}
+	setVisible(te->isEnabled());
 }
 
 void SmartBrowse::flagChanged(uint flag) {
@@ -269,6 +288,12 @@ void SmartBrowse::updatePosition() {
 	logBottomLbl->move(w - logBottomLbl->width() - 10, h - logBottomLbl->height() - 10);
 	diffBottomLbl->move(w - diffBottomLbl->width() - 10, h - diffBottomLbl->height() - 10);
 
+	// Keep the labels floating above the text and scrollbars.
+	logTopLbl->raise();
+	logBottomLbl->raise();
+	diffTopLbl->raise();
+	diffBottomLbl->raise();
+
 	updateVisibility();
 
 	// we are called also when user toggle view manually,
@@ -278,6 +303,10 @@ void SmartBrowse::updatePosition() {
 }
 
 bool SmartBrowse::wheelRolled(int delta, int flags) {
+
+	bool isDiff;
+	if (!curTextEdit(&isDiff))
+		return false;
 
 	// Filter only the wheel events that arrive immediately after a switch.
 	// Do not postpone the timeout on every event: otherwise a continuous
@@ -316,9 +345,9 @@ bool SmartBrowse::wheelRolled(int delta, int flags) {
 
 	QLabel* l;
 	if (wheelCnt > 0)
-		l = logTopLbl->isVisible() ? logTopLbl : diffTopLbl;
+		l = isDiff ? diffTopLbl : logTopLbl;
 	else
-		l = logBottomLbl->isVisible() ? logBottomLbl : diffBottomLbl;
+		l = isDiff ? diffBottomLbl : logBottomLbl;
 
 	wheelCnt = 0;
 	switchTimer.restart();
