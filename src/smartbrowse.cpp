@@ -4,6 +4,7 @@
 	Copyright: See COPYING file that comes with this distribution
 
 */
+#include <QApplication>
 #include <QContextMenuEvent>
 #include <QMenu>
 #include <QPainter>
@@ -89,6 +90,11 @@ SmartBrowse::SmartBrowse(RevsView* par) : QObject(par) {
 
 	log->installEventFilter(this);
 	diff->installEventFilter(this);
+
+	logTopLbl->installEventFilter(this);
+	logBottomLbl->installEventFilter(this);
+	diffTopLbl->installEventFilter(this);
+	diffBottomLbl->installEventFilter(this);
 
 	QScrollBar* vsbLog = log->verticalScrollBar();
 	QScrollBar* vsbDiff = diff->verticalScrollBar();
@@ -209,8 +215,20 @@ bool SmartBrowse::eventFilter(QObject *obj, QEvent *event) {
 
 	QTextEdit* te = dynamic_cast<QTextEdit*>(obj);
 	QScrollBar* sb = dynamic_cast<QScrollBar*>(obj);
+	SmartLabel* label = dynamic_cast<SmartLabel*>(obj);
 
 	QEvent::Type t = event->type();
+
+	// Labels are children of the text views, so a wheel event over a label
+	// would otherwise be lost instead of scrolling the view below it.
+	if (label && t == QEvent::Wheel) {
+		QTextEdit* parent = dynamic_cast<QTextEdit*>(label->parentWidget());
+		if (parent) {
+			QApplication::sendEvent(parent->verticalScrollBar(), event);
+			return true;
+		}
+	}
+
 	if (te && t == QEvent::Resize)
 		updatePosition();
 
@@ -261,9 +279,12 @@ void SmartBrowse::updatePosition() {
 
 bool SmartBrowse::wheelRolled(int delta, int flags) {
 
+	// Filter only the wheel events that arrive immediately after a switch.
+	// Do not postpone the timeout on every event: otherwise a continuous
+	// scroll would keep the new view unresponsive indefinitely.
 	bool justSwitched = (switchTimer.isValid() && switchTimer.elapsed() < 400);
 	if (justSwitched)
-		switchTimer.restart();
+		return true;
 
 	bool scrolling = (scrollTimer.isValid() && scrollTimer.elapsed() < 400);
 	bool directionChanged = (wheelCnt * delta < 0);
@@ -278,8 +299,8 @@ bool SmartBrowse::wheelRolled(int delta, int flags) {
 	if (!scrollingOut || scrolling)
 		scrollTimer.restart();
 
-	if (!scrollingOut || justSwitched)
-		return justSwitched; // filter wheels events just after a switch
+	if (!scrollingOut)
+		return false;
 
 	// we want a quick rolling action to be considered valid
 	bool tooSlow = (timeoutTimer.isValid() && timeoutTimer.elapsed() > 300);
