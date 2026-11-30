@@ -353,6 +353,7 @@ QPixmap ListView::pixmapFromSelection(const QStringList &revs, const QString &re
 	pixmap.fill(Qt::transparent);
 
 	QPainter painter(&pixmap);
+	painter.setRenderHints(QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
 	// render selected ref name
 	if (!ref.isEmpty()) {
 		QStyleOptionViewItem o(opt);
@@ -1158,6 +1159,7 @@ void getTagMarkParams(QString &name, QStyleOptionViewItem& o,
 	o.palette.setColor(QPalette::Window, clr);
 	o.palette.setColor(QPalette::WindowText, QColor(Qt::black));
 	o.font.setBold(isCurrent);
+	o.font.setStyleStrategy(QFont::PreferAntialias);
 }
 
 QPixmap* ListViewDelegate::getTagMarks(SCRef sha, const QStyleOptionViewItem& opt) const {
@@ -1225,7 +1227,9 @@ void ListViewDelegate::addTextPixmap(QPixmap** pp, SCRef txt, const QStyleOption
 	const unsigned int mark_spacing = 2; // Space between markers in pixels
 	unsigned int offset = pm->isNull() ? 0 : static_cast<unsigned int>(pm->width() / dpr()) + mark_spacing; // Marker's offset in the base pixmap
 
-	QFontMetrics fm(opt.font);
+	QFont font(opt.font);
+	font.setStyleStrategy(QFont::PreferAntialias);
+	QFontMetrics fm(font);
 	const unsigned int text_spacing = 4;
 #if QT_VERSION >= QT_VERSION_CHECK(5,11,0)
 			unsigned int fmw = fm.horizontalAdvance(txt);
@@ -1246,6 +1250,7 @@ void ListViewDelegate::addTextPixmap(QPixmap** pp, SCRef txt, const QStyleOption
 
 	QPainter p;
 	p.begin(newPm);
+	p.setRenderHints(QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
 
 	// TODO base palette color is not necessarily the background color of the
 	//  listview row this pixmap will be pasted into, e.g. in Qt themes that use
@@ -1257,7 +1262,7 @@ void ListViewDelegate::addTextPixmap(QPixmap** pp, SCRef txt, const QStyleOption
 
 	p.setPen(opt.palette.color(QPalette::WindowText));
 	p.setBrush(opt.palette.color(QPalette::Window));
-	p.setFont(opt.font);
+	p.setFont(font);
 
 	// Paint the new tag.
 	p.drawRect(offset, 0, text_width - 1, text_height - 1);
