@@ -9,10 +9,10 @@
 #include <QTreeView>
 #include <QItemDelegate>
 #include <QSortFilterProxyModel>
-#if QT_VERSION < QT_VERSION_CHECK(5, 0, 0)
-#include <QRegExp>
-#else
+#if QT_VERSION >= 0x060000
 #include <QRegularExpression>
+#else
+#include <QRegExp>
 #endif
 #include "common.h"
 
@@ -126,17 +126,53 @@ private:
 	int diffTargetRow;
 };
 
+class SearchWorker : public QObject {
+Q_OBJECT
+public:
+#if QT_VERSION >= 0x060000
+	SearchWorker(QVector<const Rev*> revs, SCRef fl, const QRegularExpression& re, int cn);
+#else
+	SearchWorker(QVector<const Rev*> revs, SCRef fl, const QRegExp& re, int cn);
+#endif
+	void stop() { stopped.storeRelease(1); }
+
+signals:
+	void finished(const ShaSet& results);
+
+public slots:
+	void process();
+
+private:
+	bool isMatch(const Rev* r) const;
+
+	QVector<const Rev*> revs;
+	QString filterString;
+#if QT_VERSION >= 0x060000
+	QRegularExpression filter;
+#else
+	QRegExp filter;
+#endif
+	int colNum;
+	bool isLiteral;
+	QAtomicInt stopped;
+};
+
 class ListViewProxy : public QSortFilterProxyModel {
 Q_OBJECT
 public:
 	ListViewProxy(QObject* parent, Domain* d, Git* g);
+	~ListViewProxy();
 	int setFilter(bool isOn, bool highlight, SCRef filter, int colNum, ShaSet* s);
 	bool isHighlighted(int row) const;
 
 protected:
 	virtual bool filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const;
 
+private slots:
+	void onSearchFinished(const ShaSet& results);
+
 private:
+	void clearWorker();
 	bool isMatch(int row) const;
 	bool isMatch(SCRef sha) const;
 	bool isMatch(const Rev* r) const;
@@ -144,6 +180,8 @@ private:
 	Domain* d;
 	Git* git;
 	bool isHighLight;
+	bool isParallelSearch;
+	bool hasSearchResults;
 #if QT_VERSION >= 0x060000
 	QRegularExpression filter;
 #else
@@ -152,6 +190,8 @@ private:
 	QString filterString;
 	int colNum;
 	ShaSet shaSet;
+	SearchWorker* worker;
+	QThread* workerThread;
 };
 
 #endif

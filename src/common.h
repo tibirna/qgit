@@ -9,9 +9,11 @@
 
 #include <QColor>
 #include <QEvent>
+#include <QAtomicInt>
 #include <QFont>
 #include <QHash>
 #include <QLatin1String>
+#include <QMutex>
 #include <QSet>
 #include <QVariant>
 #include <QVector>
@@ -62,6 +64,7 @@ typedef QVector<ShaString>          ShaVect;
 typedef QSet<QString>               ShaSet;
 
 uint qHash(const ShaString&); // optimized custom hash for sha strings
+Q_DECLARE_METATYPE(ShaSet)
 
 namespace QGit {
 
@@ -316,7 +319,8 @@ public:
 	Rev(const QByteArray& b, uint s, int idx, int* next, bool withDiff)
 	    : orderIdx(idx), ba(b), start(s) {
 
-		indexed = isDiffCache = isApplied = isUnApplied = false;
+		indexed.storeRelease(0);
+		isDiffCache = isApplied = isUnApplied = false;
 		descRefsMaster = ancRefsMaster = descBrnMaster = -1;
 		*next = indexData(true, withDiff);
 	}
@@ -342,6 +346,11 @@ public:
 	}
 	const QString longLog() const { setup(); return mid(lLogStart, lLogLen); }
 	const QString diff() const { setup(); return mid(diffStart, diffLen); }
+#if QT_VERSION >= 0x060000
+	bool contains(const QString& text, int col, const QRegularExpression* re = nullptr) const;
+#else
+	bool contains(const QString& text, int col, const QRegExp* re = nullptr) const;
+#endif
 
         QVector<int> lanes, children;
 	QVector<int> descRefs;     // list of descendant refs index, normally tags
@@ -352,7 +361,7 @@ public:
 	int descBrnMaster;  // by corresponding index xxxMaster
 	int orderIdx;
 private:
-	inline void setup() const { if (!indexed) indexData(false, false); }
+	void setup() const;
 	int indexData(bool quick, bool withDiff) const;
 	const QString mid(int start, int len) const;
 	const QString midSha(int start, int len) const;
@@ -361,8 +370,8 @@ private:
 	const int start;
 	mutable int parentsCnt, shaStart, comStart, autStart, autDateStart;
 	mutable int sLogStart, sLogLen, lLogStart, lLogLen, diffStart, diffLen;
-	mutable bool indexed;
-	mutable QString sLog, aut;
+	mutable QAtomicInt indexed;
+	mutable QString sLog, aut; // UI thread only; contains() bypasses these
 public:
 	bool isDiffCache, isApplied, isUnApplied; // put here to optimize padding
 };

@@ -1056,9 +1056,13 @@ void MainImpl::filterList(bool isOn, bool onlyHighlight) {
 		emit highlightPatch(isOn ? filter : "", isRegExp);
 
 	QString msg;
-	if (isOn && !onlyHighlight)
-		msg = QString("Found %1 matches. Toggle filter/highlight "
-		              "button to remove the filter").arg(matchedCnt);
+	if (isOn && !onlyHighlight) {
+		if (matchedCnt < 0)
+			msg = "Searching...";
+		else
+			msg = QString("Found %1 matches. Toggle filter/highlight "
+			              "button to remove the filter").arg(matchedCnt);
+	}
 	QApplication::postEvent(rv, new MessageEvent(msg)); // deferred message, after update
 }
 
