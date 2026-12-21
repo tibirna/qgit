@@ -8,6 +8,12 @@
 */
 
 #include <QDataStream>
+#include <QMutexLocker>
+#if QT_VERSION >= 0x060000
+#include <QRegularExpression>
+#else
+#include <QRegExp>
+#endif
 #include <QTextDocument>
 #include "common.h"
 
@@ -95,31 +101,37 @@ int Rev::indexData(bool quick, bool withDiff) const {
     if (++idx + shaXEndlLength > last)
         return error;
 
-    shaStart = idx;
+    if (quick)
+        shaStart = idx;
 
     // ok, now shaStart is valid but msgSize could be still 0 if not available
-    logEnd = shaStart - 1 + logSize;
+    logEnd = (quick ? shaStart : idx) - 1 + logSize;
     if (logEnd > last)
         return error;
 
     idx += shaLength; // now points to 'X' place holder
 
-    fixup[idx] = '\0'; // we want sha to be a '\0' terminated ascii string
+    if (quick)
+        fixup[idx] = '\0'; // we want sha to be a '\0' terminated ascii string
 
-    parentsCnt = 0;
+    int pCnt = 0;
 
     if (data[idx + 2] == '\n') // initial revision
         ++idx;
     else do {
-        parentsCnt++;
+        pCnt++;
         idx += shaEndlLength;
 
         if (idx + 1 >= last)
             break;
 
-        fixup[idx] = '\0'; // we want parents '\0' terminated
+        if (quick)
+            fixup[idx] = '\0'; // we want parents '\0' terminated
 
     } while (data[idx + 1] != '\n');
+
+    if (quick)
+        parentsCnt = pCnt;
 
     ++idx; // now points to the trailing '\n' of sha line
 
@@ -203,8 +215,58 @@ int Rev::indexData(bool quick, bool withDiff) const {
             lLogStart = lLogLen = 0;
         }
     }
-    indexed = true;
+    indexed.storeRelease(1);
     return ++revEnd;
+}
+
+void Rev::setup() const {
+
+    if (indexed.loadAcquire())
+        return;
+
+    static QMutex indexMutex;
+    QMutexLocker locker(&indexMutex);
+    if (!indexed.loadAcquire())
+        indexData(false, false);
+}
+
+#if QT_VERSION >= 0x060000
+bool Rev::contains(const QString& text, int col, const QRegularExpression* re) const {
+#else
+bool Rev::contains(const QString& text, int col, const QRegExp* re) const {
+#endif
+
+	setup();
+	int s = 0, l = 0;
+
+	if (col == QGit::LOG_COL) {
+		s = sLogStart;
+		l = sLogLen;
+	} else if (col == QGit::AUTH_COL) {
+		s = autStart;
+		l = autDateStart - autStart - 1;
+	} else if (col == QGit::LOG_MSG_COL) {
+		s = lLogStart;
+		l = lLogLen;
+	} else if (col == QGit::COMMIT_COL) {
+		s = shaStart;
+		l = 40;
+	} else
+		return false;
+
+	if (l <= 0)
+		return false;
+
+	QString target = mid(s, l); // Temporary QString, does not populate Rev cache
+	if (re) {
+#if QT_VERSION >= 0x060000
+		return re->match(target).hasMatch();
+#else
+		return target.contains(*re);
+#endif
+	}
+
+	return target.contains(text, Qt::CaseInsensitive);
 }
 
 
