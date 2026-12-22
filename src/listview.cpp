@@ -61,6 +61,8 @@ void ListView::setup(Domain* dm, Git* g) {
 	new QShortcut(Qt::Key_Down, this, SLOT(on_keyDown()));
 	new QShortcut(Qt::Key_C,    this, SLOT(on_toggleCollapseChains()));
 	new QShortcut(Qt::SHIFT | Qt::Key_C, this, SLOT(on_toggleCollapseSubtree()));
+	new QShortcut(Qt::SHIFT | Qt::Key_Right, this, SLOT(on_shiftRight()));
+	new QShortcut(Qt::SHIFT | Qt::Key_Left,  this, SLOT(on_shiftLeft()));
 
 	connect(lvd, SIGNAL(updateView()), viewport(), SLOT(update()));
 
@@ -210,6 +212,54 @@ void ListView::toggleCollapseSubtree() {
 bool ListView::isSubtreeCollapsed(SCRef sha) const {
 
 	return lp->isSubtreeCollapsed(sha);
+}
+
+void ListView::on_shiftRight() {
+
+	QModelIndex cur = currentIndex();
+	if (!cur.isValid())
+		return;
+	int r = cur.row();
+	// Expand collapsed subtree first if applicable
+	if (lp->subtreeHiddenCountAt(r) > 0) {
+		int newRow = lp->toggleSubtreeAt(r);
+		if (newRow >= 0)
+			setCurrentIndex(model()->index(newRow, 0));
+		return;
+	}
+	// Expand collapsed linear chain or merge bubble
+	if (lp->isChainRow(r)) {
+		int newRow = lp->toggleChainAt(r);
+		if (newRow >= 0)
+			setCurrentIndex(model()->index(newRow, 0));
+	}
+}
+
+void ListView::on_shiftLeft() {
+
+	QModelIndex cur = currentIndex();
+	if (!cur.isValid())
+		return;
+	int r = cur.row();
+	// Collapse expanded linear chain or merge bubble if on any row inside it
+	if (lp->isCollapseChains()) {
+		if (lp->isChainRow(r))
+			return;
+		if (lp->expandedChainAt(r)) {
+			int newRow = lp->toggleChainAt(r);
+			if (newRow >= 0)
+				setCurrentIndex(model()->index(newRow, 0));
+			return;
+		}
+		int newRow = lp->toggleChainAt(r);
+		if (newRow >= 0) {
+			setCurrentIndex(model()->index(newRow, 0));
+			return;
+		}
+	}
+	// Otherwise toggle subtree collapse on the selected commit
+	if (lp->subtreeHiddenCountAt(r) == 0)
+		toggleCollapseSubtree();
 }
 
 bool ListView::isCollapseChains() const {

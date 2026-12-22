@@ -69,6 +69,8 @@ public slots:
 	void on_keyDown();
 	void on_toggleCollapseChains();
 	void on_toggleCollapseSubtree();
+	void on_shiftRight();
+	void on_shiftLeft();
 
 protected:
 	virtual void mousePressEvent(QMouseEvent* e);
