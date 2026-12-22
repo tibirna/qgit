@@ -198,6 +198,7 @@ namespace QGit {
 	extern const QString REV_GEOM_KEY;
 	extern const QString REV_COLS_KEY;
 	extern const QString FILE_COLS_KEY;
+	extern const QString HIDE_REFS_KEY;
 	extern const QString CMT_TEMPL_KEY;
 	extern const QString CMT_ARGS_KEY;
 	extern const QString RANGE_FROM_KEY;

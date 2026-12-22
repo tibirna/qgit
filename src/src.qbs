@@ -108,6 +108,8 @@ Product {
         "annotate.h",
         "cache.cpp",
         "cache.h",
+        "chaincollapse.cpp",
+        "chaincollapse.h",
         "common.cpp",
         "common.h",
         "config.h",
