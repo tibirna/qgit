@@ -32,6 +32,7 @@
 #include "git.h"
 #include "help.h"
 #include "listview.h"
+#include "chaincollapse.h"
 #include "mainimpl.h"
 #include "inputdialog.h"
 #include "patchview.h"
@@ -1403,6 +1404,30 @@ void MainImpl::doUpdateRecentRepoMenu(SCRef newEntry) {
 	settings.setValue(REC_REP_KEY, newRecents);
 }
 
+static void capMenuEntries(QMenu* menu, int maxItems = 25) {
+
+	QList<QAction*> direct;
+	for (QAction* act : menu->actions()) {
+		if (QMenu* sub = act->menu())
+			capMenuEntries(sub, maxItems);
+		else if (!act->isSeparator())
+			direct.append(act);
+	}
+	if (direct.size() <= maxItems)
+		return;
+
+	for (int i = 0; i < direct.size(); i += maxItems) {
+		int end = qMin(i + maxItems, direct.size());
+		QString first = direct[i]->text();
+		QString last = direct[end - 1]->text();
+		QMenu* bucket = menu->addMenu(QString("%1 .. %2").arg(first, last));
+		for (int j = i; j < end; ++j) {
+			menu->removeAction(direct[j]);
+			bucket->addAction(direct[j]);
+		}
+	}
+}
+
 static void prepareRefSubmenu(QMenu* menu, const QStringList& refs, const QChar sep = '/') {
 
 	FOREACH_SL (it, refs) {
@@ -1424,6 +1449,7 @@ static void prepareRefSubmenu(QMenu* menu, const QStringList& refs, const QChar 
 		QAction* act = add_here->addAction(*it);
 		act->setData("Ref");
 	}
+	capMenuEntries(menu);
 }
 
 void MainImpl::doContexPopup(SCRef sha) {
@@ -1432,6 +1458,10 @@ void MainImpl::doContexPopup(SCRef sha) {
 	QMenu contextBrnMenu("Branches...", this);
 	QMenu contextRmtMenu("Remote branches...", this);
 	QMenu contextTagMenu("Tags...", this);
+	QMenu viewOptsMenu("Ref visibility...", this);
+	QMenu hideRemoteMenu("Hide remote...", this);
+	QMenu hidePrefixMenu("Hide branch prefix...", this);
+	QMenu hideTagPrefixMenu("Hide tag prefix...", this);
 
 	connect(&contextMenu, SIGNAL(triggered(QAction*)), this, SLOT(goRef_triggered(QAction*)));
 
@@ -1456,12 +1486,34 @@ void MainImpl::doContexPopup(SCRef sha) {
 	if (isFilePage && ActExternalEditor->isEnabled())
 		contextMenu.addAction(ActExternalEditor);
 
+	QAction* hideThisRefAct = nullptr;
+	QAction* hideRemotesAct = nullptr;
+	QAction* hideTagsAct = nullptr;
+	QAction* hideBranchesAct = nullptr;
+	QAction* collapseChainsAct = nullptr;
+	QAction* hideRefsAct = nullptr;
+	QAction* allowRefsAct = nullptr;
+	QAction* printOptsAct = nullptr;
+	QString hideThisRefName;
+	QMap<QAction*, QString> toggleGlobActs;
+	ListView* revLv = (isRevPage && rv->tab()) ? rv->tab()->listViewLog : nullptr;
+
 	if (isRevPage) {
 		updateRevVariables(sha);
 
 		auto selected_name = revision_variables.value(SELECTED_NAME).toString();
 		auto local_branches = revision_variables.value(REV_LOCAL_BRANCHES).toStringList();
 		bool isLocalBranchSelected = !selected_name.isEmpty() && local_branches.contains(selected_name);
+
+		if (!selected_name.isEmpty()) {
+			hideThisRefName = selected_name;
+			if (hideThisRefName.startsWith("tags/"))
+				hideThisRefName = hideThisRefName.mid(5);
+			else if (hideThisRefName.startsWith("remotes/"))
+				hideThisRefName = hideThisRefName.mid(8);
+			else if (hideThisRefName.startsWith("bases/"))
+				hideThisRefName = hideThisRefName.mid(6);
+		}
 
 		if (ActCommit->isEnabled() && (sha == ZERO_SHA))
 			contextMenu.addAction(ActCommit);
@@ -1484,30 +1536,202 @@ void MainImpl::doContexPopup(SCRef sha) {
 
 		contextMenu.addSeparator();
 
-		QStringList bn(git->getAllRefNames(Git::BRANCH, Git::optOnlyLoaded));
+		RefViewOpts opts = revLv ? revLv->getRefViewOpts()
+		                         : RefViewOpts::loadEffective(qApp->arguments().mid(1));
+		QString curBrn = git->getCurrentBranchName();
+
+		QStringList bn(filterHiddenRefs(git->getAllRefNames(Git::BRANCH, Git::optOnlyLoaded), Git::BRANCH, opts, curBrn));
 		bn.sort();
 		prepareRefSubmenu(&contextBrnMenu, bn);
 		contextMenu.addMenu(&contextBrnMenu);
 		contextBrnMenu.setEnabled(bn.size() > 0);
 
-		QStringList rbn(git->getAllRefNames(Git::RMT_BRANCH, Git::optOnlyLoaded));
+		QStringList rbn(filterHiddenRefs(git->getAllRefNames(Git::RMT_BRANCH, Git::optOnlyLoaded), Git::RMT_BRANCH, opts));
 		rbn.sort();
 		prepareRefSubmenu(&contextRmtMenu, rbn);
 		contextMenu.addMenu(&contextRmtMenu);
 		contextRmtMenu.setEnabled(rbn.size() > 0);
 
-		QStringList tn(git->getAllRefNames(Git::TAG, Git::optOnlyLoaded));
+		QStringList tn(filterHiddenRefs(git->getAllRefNames(Git::TAG, Git::optOnlyLoaded), Git::TAG, opts));
 		tn.sort();
 		prepareRefSubmenu(&contextTagMenu, tn);
 		contextMenu.addSeparator();
 		contextMenu.addMenu(&contextTagMenu);
 		contextTagMenu.setEnabled(tn.size() > 0);
 
+		if (revLv) {
+			contextMenu.addSeparator();
+
+			if (!hideThisRefName.isEmpty()) {
+				hideThisRefAct = contextMenu.addAction(QString("Hide \"%1\"").arg(hideThisRefName));
+				hideThisRefAct->setData("ViewAction");
+			}
+
+			hideRemotesAct = viewOptsMenu.addAction("Hide remotes");
+			hideRemotesAct->setCheckable(true);
+			hideRemotesAct->setChecked(opts.hideRemotes);
+			hideRemotesAct->setData("ViewAction");
+
+			hideTagsAct = viewOptsMenu.addAction("Hide tags");
+			hideTagsAct->setCheckable(true);
+			hideTagsAct->setChecked(opts.hideTags);
+			hideTagsAct->setData("ViewAction");
+
+			hideBranchesAct = viewOptsMenu.addAction("Hide branches (except current)");
+			hideBranchesAct->setCheckable(true);
+			hideBranchesAct->setChecked(opts.hideBranches);
+			hideBranchesAct->setData("ViewAction");
+
+			// Per-remote toggle submenu (e.g. origin -> origin/*)
+			QSet<QString> remoteNames;
+			for (const QString& rn : git->getAllRefNames(Git::RMT_BRANCH, Git::optOnlyLoaded)) {
+				int slash = rn.indexOf('/');
+				if (slash > 0)
+					remoteNames.insert(rn.left(slash));
+			}
+			if (!remoteNames.isEmpty()) {
+				QStringList sorted = remoteNames.values();
+				sorted.sort();
+				for (const QString& rm : sorted) {
+					QString glob = rm + "/*";
+					QAction* a = hideRemoteMenu.addAction(rm);
+					a->setCheckable(true);
+					a->setChecked(opts.hideGlobs.contains(glob));
+					a->setData("ViewAction");
+					toggleGlobActs.insert(a, glob);
+				}
+				viewOptsMenu.addMenu(&hideRemoteMenu);
+			}
+
+			// Per-prefix branch toggle submenu (e.g. archive -> archive/*)
+			QSet<QString> brnPrefixes;
+			for (const QString& br : git->getAllRefNames(Git::BRANCH, Git::optOnlyLoaded)) {
+				int slash = br.indexOf('/');
+				if (slash > 0)
+					brnPrefixes.insert(br.left(slash));
+			}
+			if (!brnPrefixes.isEmpty()) {
+				QStringList sorted = brnPrefixes.values();
+				sorted.sort();
+				for (const QString& pfx : sorted) {
+					QString glob = pfx + "/*";
+					QAction* a = hidePrefixMenu.addAction(pfx + "/*");
+					a->setCheckable(true);
+					a->setChecked(opts.hideGlobs.contains(glob));
+					a->setData("ViewAction");
+					toggleGlobActs.insert(a, glob);
+				}
+				viewOptsMenu.addMenu(&hidePrefixMenu);
+			}
+
+			// Per-prefix tag toggle submenu (e.g. archive -> archive/*)
+			QSet<QString> tagPrefixes;
+			for (const QString& tg : git->getAllRefNames(Git::TAG, Git::optOnlyLoaded)) {
+				int slash = tg.indexOf('/');
+				if (slash > 0)
+					tagPrefixes.insert(tg.left(slash));
+			}
+			if (!tagPrefixes.isEmpty()) {
+				QStringList sorted = tagPrefixes.values();
+				sorted.sort();
+				for (const QString& pfx : sorted) {
+					QString glob = pfx + "/*";
+					QAction* a = hideTagPrefixMenu.addAction(pfx + "/*");
+					a->setCheckable(true);
+					a->setChecked(opts.hideGlobs.contains(glob));
+					a->setData("ViewAction");
+					toggleGlobActs.insert(a, glob);
+				}
+				viewOptsMenu.addMenu(&hideTagPrefixMenu);
+			}
+
+			collapseChainsAct = viewOptsMenu.addAction("Collapse linear chains (C)");
+			collapseChainsAct->setCheckable(true);
+			collapseChainsAct->setChecked(revLv->isCollapseChains());
+			collapseChainsAct->setData("ViewAction");
+
+			viewOptsMenu.addSeparator();
+
+			hideRefsAct = viewOptsMenu.addAction("Hidden ref globs...");
+			hideRefsAct->setData("ViewAction");
+
+			allowRefsAct = viewOptsMenu.addAction("Allowed ref globs...");
+			allowRefsAct->setData("ViewAction");
+
+			printOptsAct = viewOptsMenu.addAction("Print QGIT_OPTS to stderr");
+			printOptsAct->setData("ViewAction");
+
+			contextMenu.addMenu(&viewOptsMenu);
+		}
+
 	}
 
 	QPoint p = QCursor::pos();
 	p += QPoint(10, 10);
-	contextMenu.exec(p);
+	QAction* chosen = contextMenu.exec(p);
+
+	if (chosen && revLv) {
+		RefViewOpts opts = revLv->getRefViewOpts();
+		if (chosen == hideThisRefAct && !hideThisRefName.isEmpty()) {
+			if (!opts.hideGlobs.contains(hideThisRefName))
+				opts.hideGlobs.append(hideThisRefName);
+			revLv->setRefViewOpts(opts, true, true);
+		} else if (chosen == hideRemotesAct) {
+			opts.hideRemotes = !opts.hideRemotes;
+			revLv->setRefViewOpts(opts, true, true);
+		} else if (chosen == hideTagsAct) {
+			opts.hideTags = !opts.hideTags;
+			revLv->setRefViewOpts(opts, true, true);
+		} else if (chosen == hideBranchesAct) {
+			opts.hideBranches = !opts.hideBranches;
+			revLv->setRefViewOpts(opts, true, true);
+		} else if (chosen == collapseChainsAct) {
+			revLv->on_toggleCollapseChains();
+		} else if (toggleGlobActs.contains(chosen)) {
+			QString glob = toggleGlobActs.value(chosen);
+			if (opts.hideGlobs.contains(glob))
+				opts.hideGlobs.removeAll(glob);
+			else
+				opts.hideGlobs.append(glob);
+			revLv->setRefViewOpts(opts, true, true);
+		} else if (chosen == printOptsAct) {
+			opts.printEnvToStderr();
+		} else if (chosen == hideRefsAct) {
+			bool ok = false;
+			QString cur = opts.hideGlobs.join(", ");
+			QString text = QInputDialog::getText(
+				this, "Hidden ref globs",
+				"Comma-separated globs to hide (e.g. archive/*, origin/*):",
+				QLineEdit::Normal, cur, &ok);
+			if (ok) {
+				QStringList pats;
+				for (const QString& part : text.split(',', QGIT_SPLITBEHAVIOR(SkipEmptyParts))) {
+					QString t = part.trimmed();
+					if (!t.isEmpty())
+						pats.append(t);
+				}
+				opts.hideGlobs = pats;
+				revLv->setRefViewOpts(opts, true, true);
+			}
+		} else if (chosen == allowRefsAct) {
+			bool ok = false;
+			QString cur = opts.allowGlobs.join(", ");
+			QString text = QInputDialog::getText(
+				this, "Allowed ref globs",
+				"Comma-separated globs to always show (overrides --hide, e.g. v6.*, akpm/*):",
+				QLineEdit::Normal, cur, &ok);
+			if (ok) {
+				QStringList pats;
+				for (const QString& part : text.split(',', QGIT_SPLITBEHAVIOR(SkipEmptyParts))) {
+					QString t = part.trimmed();
+					if (!t.isEmpty())
+						pats.append(t);
+				}
+				opts.allowGlobs = pats;
+				revLv->setRefViewOpts(opts, true, true);
+			}
+		}
+	}
 
 	// remove selected ref name after showing the popup
 	revision_variables.remove(SELECTED_NAME);
