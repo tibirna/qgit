@@ -50,7 +50,7 @@ int main(int argc, char* argv[]) {
 		"  --allow=<glob>                    Unhide refs matching glob (overrides hide)\n"
 		"  --1st=<commit>                    Truncate history before <commit> (0=full, N=-nN, ~N=HEAD~N)\n"
 		"  -o                                With --1st, step back one commit (~1) to include <commit>\n"
-		"  --snapshot=<file.png>             Save window snapshot after load and exit (also SIGUSR1)\n"
+		"  --snapshot=<file.png>             Save window snapshot after load (also SIGUSR1)\n"
 		"  --collapse-chains / --no-collapse-chains\n"
 		"                                    Collapse linear commit runs into +N");
 	parser.addPositionalArgument("git-log-args",

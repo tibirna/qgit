@@ -34,6 +34,7 @@ struct RefViewOpts {
 	QStringList allowGlobs; // --allow=<glob> (overrides hides; no bash '!' needed)
 	QString firstCommit;    // --1st=<commit> (forwards ^<commit> to git log)
 	bool firstOlder = false;// -o (with --1st, step back by ~1)
+	QString snapshotPath;   // --snapshot=<file.png> (grab window and quit)
 
 	void loadSettings();
 	void saveSettings() const;

@@ -141,6 +141,7 @@ protected slots:
 	void ActAbout_activated();
 	void ActHelp_activated();
 	void ActMarkDiffToSha_activated();
+	void onSnapshotSignal();
 	void closeEvent(QCloseEvent* ce);
 
 private:

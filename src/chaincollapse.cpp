@@ -131,6 +131,10 @@ void RefViewOpts::parseArgs(const QStringList& args, QStringList* remaining) {
 			firstCommit = a.mid(6).trimmed();
 		} else if (a == "-o") {
 			firstOlder = true;
+		} else if (a == "--snapshot" && i + 1 < args.size()) {
+			snapshotPath = args[++i].trimmed();
+		} else if (a.startsWith("--snapshot=")) {
+			snapshotPath = a.mid(11).trimmed();
 		} else if (remaining) {
 			remaining->append(a);
 		}

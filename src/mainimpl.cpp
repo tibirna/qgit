@@ -32,7 +32,26 @@
 #include "git.h"
 #include "help.h"
 #include "listview.h"
+#include "FileHistory.h"
 #include "chaincollapse.h"
+#ifndef Q_OS_WIN32
+#include <QSocketNotifier>
+#include <cerrno>
+#include <csignal>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+static int s_sigusr1Fd[2] = { -1, -1 };
+static struct sigaction s_prevSigusr1;
+static bool s_sigusr1Installed = false;
+static void handleSigUsr1(int) {
+	int savedErrno = errno;
+	char b = 1;
+	(void)::write(s_sigusr1Fd[0], &b, 1);
+	errno = savedErrno;
+}
+#endif
 #include "mainimpl.h"
 #include "inputdialog.h"
 #include "patchview.h"
@@ -210,6 +229,59 @@ connect(tabWdg, SIGNAL(tabCloseRequested(int)), SLOT(tabBar_tabCloseRequested(in
 
 	// MainImpl c'tor is called before to enter event loop,
 	// but some stuff requires event loop to init properly
+	RefViewOpts startOpts = RefViewOpts::loadEffective(arglist);
+#ifndef Q_OS_WIN32
+	if (s_sigusr1Fd[0] < 0 && ::socketpair(AF_UNIX, SOCK_STREAM, 0, s_sigusr1Fd) == 0) {
+		for (int i = 0; i < 2; ++i) {
+			int fl = ::fcntl(s_sigusr1Fd[i], F_GETFL, 0);
+			if (fl >= 0)
+				::fcntl(s_sigusr1Fd[i], F_SETFL, fl | O_NONBLOCK);
+			int fdfl = ::fcntl(s_sigusr1Fd[i], F_GETFD, 0);
+			if (fdfl >= 0)
+				::fcntl(s_sigusr1Fd[i], F_SETFD, fdfl | FD_CLOEXEC);
+		}
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = handleSigUsr1;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = SA_RESTART;
+		if (::sigaction(SIGUSR1, &sa, &s_prevSigusr1) == 0)
+			s_sigusr1Installed = true;
+		QString liveSnapPath = startOpts.snapshotPath.isEmpty()
+		                       ? QString("/tmp/qgit-snapshot.png")
+		                       : startOpts.snapshotPath;
+		QSocketNotifier* sn = new QSocketNotifier(s_sigusr1Fd[1], QSocketNotifier::Read, this);
+		QObject::connect(sn, SIGNAL(activated(int)), this, SLOT(onSnapshotSignal()));
+		this->setProperty("snapshotPath", liveSnapPath);
+		QObject::connect(this, &QObject::destroyed, []() {
+			if (s_sigusr1Installed) {
+				::sigaction(SIGUSR1, &s_prevSigusr1, NULL);
+				s_sigusr1Installed = false;
+			}
+			for (int i = 0; i < 2; ++i) {
+				if (s_sigusr1Fd[i] >= 0) {
+					::close(s_sigusr1Fd[i]);
+					s_sigusr1Fd[i] = -1;
+				}
+			}
+		});
+	}
+#endif
+	if (!startOpts.snapshotPath.isEmpty()) {
+		QString snapPath = startOpts.snapshotPath;
+		QObject::connect(git, &Git::treeIndexed, this, [this, snapPath]() {
+			QTimer::singleShot(300, this, [this, snapPath]() {
+				if (this->grab().save(snapPath)) {
+					fprintf(stderr, "qgit: saved snapshot to %s\n",
+					        snapPath.toLocal8Bit().constData());
+				} else {
+					fprintf(stderr, "qgit: failed to save snapshot to %s\n",
+					        snapPath.toLocal8Bit().constData());
+				}
+				fflush(stderr);
+			});
+		});
+	}
 	QTimer::singleShot(10, this, SLOT(initWithEventLoopActive()));
 }
 
@@ -2751,4 +2823,24 @@ bool MainImpl::confirmGitOperation(const QString& title, const QString& text, QM
 						QMessageBox::Yes|QMessageBox::No, this);
 
 	return msgBox.exec() == QMessageBox::Yes;
+}
+
+void MainImpl::onSnapshotSignal() {
+#ifndef Q_OS_WIN32
+	char buf[64];
+	while (::read(s_sigusr1Fd[1], buf, sizeof(buf)) > 0) {
+		// drain queued signals
+	}
+	QString liveSnapPath = property("snapshotPath").toString();
+	if (liveSnapPath.isEmpty())
+		liveSnapPath = QString("/tmp/qgit-snapshot.png");
+	if (this->grab().save(liveSnapPath)) {
+		fprintf(stderr, "qgit: saved snapshot to %s\n",
+		        liveSnapPath.toLocal8Bit().constData());
+	} else {
+		fprintf(stderr, "qgit: failed to save snapshot to %s\n",
+		        liveSnapPath.toLocal8Bit().constData());
+	}
+	fflush(stderr);
+#endif
 }
