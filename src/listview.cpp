@@ -1671,6 +1671,12 @@ void ListViewProxy::rebuildCompactLanes() {
 		return;
 
 	const int rows = rowCount();
+	// Avoid O(N) memory/CPU stall on full-history loads (e.g. Linux --all);
+	// Rev::lanes is computed lazily for visible rows instead.
+	const int maxCompactRows = 50000;
+	if (rows <= 0 || rows > maxCompactRows)
+		return;
+
 	QVector<CompactLaneNode> nodes;
 	nodes.reserve(rows);
 
