@@ -16,11 +16,21 @@ class Git;
 class ShaString;
 
 struct ChainSpan {
+	enum MergeKind {
+		NotMerge = 0,
+		SimpleMerge,  // 2-parent, side chain returns to M->parent(0) -> [⊃ +N]
+		CrossMerge,   // 2-parent, side chain forked earlier          -> [⊃x +N]
+		OctopusMerge  // 3+ parents, last side chain folded onto M    -> [⊃3 +N]
+	};
 	ChainSpan() : startRow(-1), endRow(-1) {}
 	ChainSpan(int s, int e) : startRow(s), endRow(e) {}
 	int startRow;
 	int endRow;
+	bool isMergeBubble = false;
+	MergeKind mergeKind = NotMerge;
+	int parentCount = 0;
 	int count() const { return endRow - startRow + 1; }
+	int hiddenCount() const { return isMergeBubble ? (endRow - startRow) : count(); }
 };
 
 // View options controlling ref visibility and linear chain collapsing.

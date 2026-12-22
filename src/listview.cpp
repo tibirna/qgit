@@ -421,6 +421,12 @@ void ListView::mousePressEvent(QMouseEvent* e) {
 		if (idx.isValid() && lp->isChainRow(idx.row())) {
 			const ChainSpan* span = lp->chainAt(idx.row());
 			if (span && idx.column() == LOG_COL) {
+				if (span->isMergeBubble) {
+					int newRow = lp->toggleChainAt(idx.row());
+					if (newRow >= 0)
+						setCurrentIndex(model()->index(newRow, 0));
+					return;
+				}
 				int tagW = 0;
 				ListViewDelegate* lvd = static_cast<ListViewDelegate*>(itemDelegate());
 				const Rev* r = fh->revAt(span->startRow);
@@ -1298,9 +1304,19 @@ void ListViewDelegate::paintLog(QPainter* p, const QStyleOptionViewItem& opt,
 			delete pm;
 		}
 		int hits = lp->chainMatchCount(*span);
+		int cnt = span->hiddenCount();
+		QString prefix;
+		if (span->mergeKind == ChainSpan::SimpleMerge)
+			prefix = QString::fromUtf8("\xe2\x8a\x83 +");
+		else if (span->mergeKind == ChainSpan::CrossMerge)
+			prefix = QString::fromUtf8("\xe2\x8a\x83x +");
+		else if (span->mergeKind == ChainSpan::OctopusMerge)
+			prefix = QString::fromUtf8("\xe2\x8a\x83%1 +").arg(span->parentCount);
+		else
+			prefix = QString("+");
 		QString badge = (hits > 0)
-		                ? QString("+%1 (%2 hits)").arg(span->count()).arg(hits)
-		                : QString("+%1").arg(span->count());
+		                ? QString("%1%2 (%3 hits)").arg(prefix).arg(cnt).arg(hits)
+		                : QString("%1%2").arg(prefix).arg(cnt);
 		QFont bFont = opt.font;
 		bFont.setBold(true);
 		QFontMetrics fm(bFont);
@@ -1319,6 +1335,12 @@ void ListViewDelegate::paintLog(QPainter* p, const QStyleOptionViewItem& opt,
 		p->drawText(br, Qt::AlignCenter, badge);
 		p->restore();
 		newOpt.rect.adjust(bw + 6, 0, 0, 0);
+
+		if (span->isMergeBubble) {
+			QItemDelegate::paint(p, newOpt, index);
+			return;
+		}
+
 		newOpt.font.setItalic(true);
 		QItemDelegate::paint(p, newOpt, index);
 
@@ -1770,25 +1792,42 @@ void ListViewProxy::rebuildCompactLanes() {
 			node.isBoundary = false;
 			node.isApplied = false;
 		} else if (span && sr == span->startRow) {
-			const Rev* rEnd = fh->revAt(span->endRow);
-			QStringList endParents = rEnd ? rEnd->parents() : r->parents();
-			// Only keep a lane edge if the base commit is immediately below;
-			// otherwise close the column and rely on the "--> <base>" link.
-			QString nextSha;
-			if (pr + 1 < rows) {
-				QModelIndex nextIdx = mapToSource(index(pr + 1, 0));
-				if (nextIdx.isValid()) {
-					const Rev* nextRev = fh->revAt(nextIdx.row());
-					if (nextRev)
-						nextSha = nextRev->sha();
+			if (span->isMergeBubble) {
+				if (span->mergeKind == ChainSpan::OctopusMerge && r->parentsCount() >= 3) {
+					// Drop only the folded last side parent; keep other branch edges
+					QStringList kept;
+					for (uint pi = 0; pi < r->parentsCount() - 1; ++pi)
+						kept.append(QString(r->parent(pi)));
+					node.parents = kept;
+				} else {
+					// Folded 2-parent merge bubble: keep only trunk edge (parent 0)
+					node.parents = (r->parentsCount() >= 1)
+					               ? QStringList(QString(r->parent(0)))
+					               : QStringList();
 				}
+				node.isBoundary = r->isBoundary();
+				node.isApplied = r->isApplied;
+			} else {
+				const Rev* rEnd = fh->revAt(span->endRow);
+				QStringList endParents = rEnd ? rEnd->parents() : r->parents();
+				// Only keep a lane edge if the base commit is immediately below;
+				// otherwise close the column and rely on the "--> <base>" link.
+				QString nextSha;
+				if (pr + 1 < rows) {
+					QModelIndex nextIdx = mapToSource(index(pr + 1, 0));
+					if (nextIdx.isValid()) {
+						const Rev* nextRev = fh->revAt(nextIdx.row());
+						if (nextRev)
+							nextSha = nextRev->sha();
+					}
+				}
+				if (endParents.size() == 1 && endParents.first() == nextSha)
+					node.parents = endParents;
+				else
+					node.parents.clear();
+				node.isBoundary = false;
+				node.isApplied = false;
 			}
-			if (endParents.size() == 1 && endParents.first() == nextSha)
-				node.parents = endParents;
-			else
-				node.parents.clear();
-			node.isBoundary = false;
-			node.isApplied = false;
 		} else {
 			node.parents = r->parents();
 			node.isBoundary = r->isBoundary();
@@ -1973,15 +2012,77 @@ void ListViewProxy::rebuildChainIndex() {
 
 	const int rows = fh->rowCount();
 	chains = computeChains(fh, git, 2, viewOpts);
+
+	// Fold merge bubbles directly onto their merge row M:
+	// - SimpleMerge:  2-parent, rTop == parent(1), rBot->parent(0) == parent(0)
+	// - CrossMerge:   2-parent, rTop == parent(1), rBot->parent(0) != parent(0)
+	// - OctopusMerge: 3+ parents, rTop == last parent (parent(k-1))
+	for (int ci = 0; ci < chains.size(); ++ci) {
+		ChainSpan& span = chains[ci];
+		int mr = span.startRow - 1;
+		if (mr < 0)
+			continue;
+		const Rev* m = fh->revAt(mr);
+		const Rev* rTop = fh->revAt(span.startRow);
+		const Rev* rBot = fh->revAt(span.endRow);
+		if (!m || !rTop || !rBot || rBot->parentsCount() != 1)
+			continue;
+
+		const uint pc = m->parentsCount();
+		if (pc == 2 && rTop->sha() == m->parent(1)) {
+			span.startRow = mr;
+			span.isMergeBubble = true;
+			span.parentCount = 2;
+			span.mergeKind = (rBot->parent(0) == m->parent(0))
+			                 ? ChainSpan::SimpleMerge
+			                 : ChainSpan::CrossMerge;
+		} else if (pc >= 3 && rTop->sha() == m->parent(pc - 1)) {
+			span.startRow = mr;
+			span.isMergeBubble = true;
+			span.parentCount = static_cast<int>(pc);
+			span.mergeKind = ChainSpan::OctopusMerge;
+		}
+	}
+
+	// Also fold 1-commit 2-parent merge bubbles (2 lines -> 1 line),
+	// since minLen = 2 in computeChains() only catches 2+ commit side chains.
 	sourceToChain.fill(-1, rows);
+	for (int ci = 0; ci < chains.size(); ++ci) {
+		const ChainSpan& span = chains[ci];
+		for (int r = span.startRow; r <= span.endRow && r < rows; ++r)
+			sourceToChain[r] = ci;
+	}
+	for (int mr = 0; mr + 1 < rows; ++mr) {
+		if (sourceToChain[mr] >= 0 || sourceToChain[mr + 1] >= 0)
+			continue;
+		const Rev* m = fh->revAt(mr);
+		const Rev* c = fh->revAt(mr + 1);
+		if (!m || !c || m->parentsCount() != 2 || c->parentsCount() != 1)
+			continue;
+		if (c->children.size() != 1 || c->sha() != m->parent(1))
+			continue;
+		if (hasVisibleRef(c->sha(), git, viewOpts))
+			continue;
+		ChainSpan sp;
+		sp.startRow = mr;
+		sp.endRow = mr + 1;
+		sp.isMergeBubble = true;
+		sp.parentCount = 2;
+		sp.mergeKind = (c->parent(0) == m->parent(0))
+		               ? ChainSpan::SimpleMerge
+		               : ChainSpan::CrossMerge;
+		int ci = chains.size();
+		chains.append(sp);
+		sourceToChain[mr] = ci;
+		sourceToChain[mr + 1] = ci;
+	}
+
 	chainExpanded.fill(false, chains.size());
 
 	for (int ci = 0; ci < chains.size(); ++ci) {
 		const ChainSpan& span = chains[ci];
 		if (expandedChains.contains(fh->sha(span.startRow)))
 			chainExpanded[ci] = true;
-		for (int r = span.startRow; r <= span.endRow && r < rows; ++r)
-			sourceToChain[r] = ci;
 	}
 }
 
@@ -2138,7 +2239,7 @@ QVariant ListViewProxy::data(const QModelIndex& idx, int role) const {
 
 	if (role == Qt::DisplayRole && idx.column() == LOG_COL) {
 		const ChainSpan* span = chainAt(idx.row());
-		if (span)
+		if (span && !span->isMergeBubble)
 			return chainSummaryText(d->model(), *span);
 	}
 	if (role == Qt::ToolTipRole) {
@@ -2147,13 +2248,24 @@ QVariant ListViewProxy::data(const QModelIndex& idx, int role) const {
 			const int maxLines = 20;
 			FileHistory* fh = d->model();
 			QStringList lines;
-			int total = span->count();
+			int firstOff = span->isMergeBubble ? 1 : 0;
+			int total = span->count() - firstOff;
 			int hits = chainMatchCount(*span);
-			if (hits > 0)
+			if (span->isMergeBubble) {
+				const Rev* m = fh->revAt(span->startRow);
+				QString kind = (span->mergeKind == ChainSpan::CrossMerge)
+				               ? "Cross-branch merge"
+				               : (span->mergeKind == ChainSpan::OctopusMerge
+				                  ? QString("Octopus merge (%1 parents)").arg(span->parentCount)
+				                  : "Merged");
+				if (m)
+					lines.append(QString("%1: %2 commit(s) into %3").arg(kind).arg(total).arg(m->shortLog()));
+			} else if (hits > 0) {
 				lines.append(QString("%1 matching commit(s) in this chain:").arg(hits));
+			}
 			int shown = qMin(total, maxLines);
 			for (int i = 0; i < shown; ++i) {
-				const Rev* r = fh->revAt(span->startRow + i);
+				const Rev* r = fh->revAt(span->startRow + firstOff + i);
 				if (!r)
 					continue;
 				QString mark = (hits > 0 && shaSet.contains(r->sha())) ? "* " : "  ";
