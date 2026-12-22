@@ -2712,6 +2712,7 @@ void Git::loadFileCache() {
 void Git::loadFileNames() {
 
         indexTree(); // we are sure data loading is finished at this point
+        emit treeIndexed();
 
         int revCnt = 0;
         QString diffTreeBuf;

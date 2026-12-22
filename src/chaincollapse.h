@@ -13,6 +13,15 @@
 
 class FileHistory;
 class Git;
+class ShaString;
+
+struct ChainSpan {
+	ChainSpan() : startRow(-1), endRow(-1) {}
+	ChainSpan(int s, int e) : startRow(s), endRow(e) {}
+	int startRow;
+	int endRow;
+	int count() const { return endRow - startRow + 1; }
+};
 
 // View options controlling ref visibility and linear chain collapsing.
 // Shared across QSettings, QGIT_OPTS env var, CLI args, and the UI popup.
@@ -38,11 +47,26 @@ struct RefViewOpts {
 };
 
 // Wildcard glob matching (e.g. "archive/*", "wip/*").
-bool isRefHidden(const QString& refName, const QStringList& patterns);
 bool isRefHidden(const QString& refName, uint refType, const RefViewOpts& opts,
                  bool isCurrentBranch = false);
-QStringList filterHiddenRefs(const QStringList& refs, const QStringList& patterns);
+bool hasVisibleRef(const ShaString& sha, const Git* git, const RefViewOpts& opts);
 QStringList filterHiddenRefs(const QStringList& refs, uint refType, const RefViewOpts& opts,
                              const QString& currentBranch = QString());
+
+// A visible row node used to compute compact graph lanes over collapsed rows.
+struct CompactLaneNode {
+	QString sha;
+	QStringList parents;
+	bool isBoundary = false;
+	bool isApplied = false;
+};
+
+// Recompute Lanes over a list of visible nodes without mutating FileHistory.
+QVector<QVector<int>> computeCompactLanes(const QVector<CompactLaneNode>& nodes);
+
+// Find maximal contiguous runs of commits with 1 parent, 1 child, and no
+// visible (non-hidden) refs. Only runs of length >= minLen are returned.
+QVector<ChainSpan> computeChains(const FileHistory* fh, const Git* git, int minLen = 2,
+                                 const RefViewOpts& opts = RefViewOpts());
 
 #endif // CHAINCOLLAPSE_H

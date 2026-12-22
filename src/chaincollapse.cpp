@@ -191,26 +191,6 @@ RefViewOpts RefViewOpts::loadEffective(const QStringList& cliArgs) {
 	return opts;
 }
 
-bool isRefHidden(const QString& refName, const QStringList& patterns) {
-
-	if (patterns.isEmpty() || refName.isEmpty())
-		return false;
-
-	bool hidden = false;
-	for (const QString& raw : patterns) {
-		QString pat = raw.trimmed();
-		if (pat.isEmpty())
-			continue;
-		if (pat.startsWith('!')) {
-			if (globMatches(refName, pat.mid(1)))
-				return false; // explicit negation unhides
-		} else if (globMatches(refName, pat)) {
-			hidden = true;
-		}
-	}
-	return hidden;
-}
-
 bool isRefHidden(const QString& refName, uint refType, const RefViewOpts& opts,
                  bool isCurrentBranch) {
 
@@ -250,20 +230,6 @@ bool isRefHidden(const QString& refName, uint refType, const RefViewOpts& opts,
 	return false;
 }
 
-QStringList filterHiddenRefs(const QStringList& refs, const QStringList& patterns) {
-
-	if (patterns.isEmpty())
-		return refs;
-
-	QStringList out;
-	out.reserve(refs.size());
-	for (const QString& r : refs) {
-		if (!isRefHidden(r, patterns))
-			out.append(r);
-	}
-	return out;
-}
-
 QStringList filterHiddenRefs(const QStringList& refs, uint refType, const RefViewOpts& opts,
                              const QString& currentBranch) {
 
@@ -273,6 +239,129 @@ QStringList filterHiddenRefs(const QStringList& refs, uint refType, const RefVie
 		bool isCur = (!currentBranch.isEmpty() && refType == Git::BRANCH && r == currentBranch);
 		if (!isRefHidden(r, refType, opts, isCur))
 			out.append(r);
+	}
+	return out;
+}
+
+bool hasVisibleRef(const ShaString& sha, const Git* git,
+                   const RefViewOpts& opts) {
+
+	uint rt = git ? git->checkRef(sha, Git::ANY_REF) : 0;
+	if (!rt)
+		return false;
+
+	const uint types[] = { Git::BRANCH, Git::RMT_BRANCH, Git::TAG, Git::REF };
+	QString curBrn = git->getCurrentBranchName();
+	for (uint t : types) {
+		if (!(rt & t))
+			continue;
+		QStringList names = git->getRefNames(sha, t);
+		for (const QString& name : names) {
+			bool isCur = (t == Git::BRANCH && name == curBrn);
+			if (!isRefHidden(name, t, opts, isCur))
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool isLinearInterior(const Rev* r, const Git* git,
+                             const RefViewOpts& opts) {
+
+	if (!r)
+		return false;
+	if (r->parentsCount() != 1)
+		return false;
+	if (r->children.size() != 1)
+		return false;
+	if (hasVisibleRef(r->sha(), git, opts))
+		return false;
+	return true;
+}
+
+static bool isLinearTipStart(const Rev* r) {
+
+	// Include branch tips (0 children) as well as labelled single-child commits
+	// like HEAD (child is ZERO_SHA) or a branch merged directly into a merge commit.
+	return (r && r->parentsCount() == 1 && r->children.size() <= 1);
+}
+
+QVector<ChainSpan> computeChains(const FileHistory* fh, const Git* git, int minLen,
+                                 const RefViewOpts& opts) {
+
+	QVector<ChainSpan> chains;
+	if (!fh || minLen < 2)
+		return chains;
+
+	const int rows = fh->rowCount();
+	int runStart = -1;
+
+	for (int i = 0; i < rows; ++i) {
+		const Rev* r = fh->revAt(i);
+		if (isLinearInterior(r, git, opts)) {
+			if (runStart < 0)
+				runStart = i;
+		} else if (runStart < 0 && isLinearTipStart(r)) {
+			// Allow a branch tip to start a collapsed chain so the tip label
+			// and its "+N" pill share a single line.
+			runStart = i;
+		} else {
+			if (runStart >= 0 && i - runStart >= minLen)
+				chains.append(ChainSpan(runStart, i - 1));
+			runStart = isLinearTipStart(r) ? i : -1;
+		}
+	}
+
+	if (runStart >= 0 && rows - runStart >= minLen)
+		chains.append(ChainSpan(runStart, rows - 1));
+
+	return chains;
+}
+
+QVector<QVector<int>> computeCompactLanes(const QVector<CompactLaneNode>& nodes) {
+
+	QVector<QVector<int>> out;
+	out.reserve(nodes.size());
+	Lanes lns;
+
+	for (const CompactLaneNode& n : nodes) {
+		if (lns.isEmpty())
+			lns.init(n.sha);
+
+		bool isDiscontinuity = false;
+		bool isFork = lns.isFork(n.sha, isDiscontinuity);
+		bool isMerge = (n.parents.size() > 1);
+		bool isInitial = n.parents.isEmpty();
+
+		if (isDiscontinuity)
+			lns.changeActiveLane(n.sha);
+
+		lns.setBoundary(n.isBoundary);
+
+		if (isFork)
+			lns.setFork(n.sha);
+		if (isMerge)
+			lns.setMerge(n.parents);
+		if (n.isApplied)
+			lns.setApplied();
+		if (isInitial)
+			lns.setInitial();
+
+		QVector<int> rowLanes;
+		lns.getLanes(rowLanes);
+		out.append(rowLanes);
+
+		QString nextSha = isInitial ? QString() : n.parents.first();
+		lns.nextParent(nextSha);
+
+		if (n.isApplied)
+			lns.afterApplied();
+		if (isMerge)
+			lns.afterMerge();
+		if (isFork)
+			lns.afterFork();
+		if (lns.isBranch())
+			lns.afterBranch();
 	}
 	return out;
 }

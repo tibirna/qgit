@@ -14,6 +14,7 @@
 #else
 #include <QRegExp>
 #endif
+#include "chaincollapse.h"
 #include "common.h"
 
 class Git;
@@ -21,6 +22,7 @@ class StateInfo;
 class Domain;
 class FileHistory;
 class ListViewProxy;
+class QThread;
 
 class ListView: public QTreeView {
 Q_OBJECT
@@ -44,6 +46,9 @@ public:
 	QString refNameAt(const QPoint &pos);
 	const QString& selectedRefName() const {return lastRefName;}
 	void markDiffToSha(SCRef sha);
+	bool isCollapseChains() const;
+	void setRefViewOpts(const RefViewOpts& opts, bool printEnv = false, bool save = false);
+	const RefViewOpts& getRefViewOpts() const;
 
 signals:
 	void lanesContextMenuRequested(const QStringList&, const QStringList&);
@@ -60,9 +65,11 @@ public slots:
 	void on_changeFont(const QFont& f);
 	void on_keyUp();
 	void on_keyDown();
+	void on_toggleCollapseChains();
 
 protected:
 	virtual void mousePressEvent(QMouseEvent* e);
+	virtual void mouseDoubleClickEvent(QMouseEvent* e);
 	virtual void mouseMoveEvent(QMouseEvent* e);
 	virtual void mouseReleaseEvent(QMouseEvent* e);
 	virtual void dragEnterEvent(QDragEnterEvent* e);
@@ -164,15 +171,31 @@ public:
 	~ListViewProxy();
 	int setFilter(bool isOn, bool highlight, SCRef filter, int colNum, ShaSet* s);
 	bool isHighlighted(int row) const;
+	void setCollapseChains(bool on);
+	bool isCollapseChains() const { return chainsCollapsed; }
+	void setRefViewOpts(const RefViewOpts& opts, bool printEnv = false, bool save = false);
+	const RefViewOpts& getRefViewOpts() const { return viewOpts; }
+	bool isChainRow(int proxyRow) const;
+	const ChainSpan* chainAt(int proxyRow) const;
+	int chainMatchCount(const ChainSpan& span) const;
+	bool chainBaseInfo(const ChainSpan& span, QString* labelOut, QString* shaOut, QString* subjectOut = nullptr) const;
+	const QVector<int>* compactLanesAt(int proxyRow) const;
+	int toggleChainAt(int proxyRow);
+	virtual QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const;
 
 protected:
 	virtual bool filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const;
 
 private slots:
 	void onSearchFinished(const ShaSet& results);
+	void onTreeIndexed();
 
 private:
 	void clearWorker();
+	void rebuildChainIndex();
+	void rebuildCompactLanes();
+	const ChainSpan* chainForSourceRow(int sourceRow) const;
+	bool isHiddenByChain(int sourceRow) const;
 	bool isMatch(int row) const;
 	bool isMatch(SCRef sha) const;
 	bool isMatch(const Rev* r) const;
@@ -182,6 +205,14 @@ private:
 	bool isHighLight;
 	bool isParallelSearch;
 	bool hasSearchResults;
+	bool filterActive;
+	bool chainsCollapsed;
+	QVector<ChainSpan> chains;
+	QVector<int> sourceToChain;
+	QVector<bool> chainExpanded;
+	QVector<QVector<int>> compactLanes;
+	QSet<QString> expandedChains;
+	RefViewOpts viewOpts;
 #if QT_VERSION >= 0x060000
 	QRegularExpression filter;
 #else
