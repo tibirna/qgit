@@ -1480,6 +1480,23 @@ ListViewProxy::ListViewProxy(QObject* p, Domain * dm, Git * g) : QSortFilterProx
 	setDynamicSortFilter(false);
 	connect(git, SIGNAL(treeIndexed()),
 	        this, SLOT(onTreeIndexed()));
+	if (d && d->model())
+		connect(d->model(), SIGNAL(modelAboutToBeReset()),
+		        this, SLOT(onSourceModelReset()));
+}
+
+void ListViewProxy::onSourceModelReset() {
+
+	// Stop any running background search and drop stale chain/lane caches
+	// before FileHistory frees its Rev pointers during a reload (e.g. --all).
+	clearWorker();
+	isParallelSearch = false;
+	hasSearchResults = false;
+	filterActive = false;
+	chains.clear();
+	sourceToChain.clear();
+	chainExpanded.clear();
+	compactLanes.clear();
 }
 
 void ListViewProxy::onTreeIndexed() {
@@ -1736,7 +1753,7 @@ const ChainSpan* ListViewProxy::chainForSourceRow(int sourceRow) const {
 		return nullptr;
 
 	int ci = sourceToChain[sourceRow];
-	if (ci < 0 || chainExpanded[ci])
+	if (ci < 0 || ci >= chains.size() || chainExpanded[ci])
 		return nullptr;
 
 	return &chains[ci];

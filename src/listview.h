@@ -189,6 +189,7 @@ protected:
 private slots:
 	void onSearchFinished(const ShaSet& results);
 	void onTreeIndexed();
+	void onSourceModelReset();
 
 private:
 	void clearWorker();
