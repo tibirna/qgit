@@ -60,6 +60,7 @@ void ListView::setup(Domain* dm, Git* g) {
 	new QShortcut(Qt::Key_Up,   this, SLOT(on_keyUp()));
 	new QShortcut(Qt::Key_Down, this, SLOT(on_keyDown()));
 	new QShortcut(Qt::Key_C,    this, SLOT(on_toggleCollapseChains()));
+	new QShortcut(Qt::SHIFT | Qt::Key_C, this, SLOT(on_toggleCollapseSubtree()));
 
 	connect(lvd, SIGNAL(updateView()), viewport(), SLOT(update()));
 
@@ -189,6 +190,26 @@ void ListView::on_toggleCollapseChains() {
 	RefViewOpts opts = lp->getRefViewOpts();
 	opts.collapseChains = !opts.collapseChains;
 	lp->setRefViewOpts(opts, true);
+}
+
+void ListView::on_toggleCollapseSubtree() {
+
+	toggleCollapseSubtree();
+}
+
+void ListView::toggleCollapseSubtree() {
+
+	QModelIndex cur = currentIndex();
+	if (!cur.isValid())
+		return;
+	int newRow = lp->toggleSubtreeAt(cur.row());
+	if (newRow >= 0)
+		setCurrentIndex(model()->index(newRow, 0));
+}
+
+bool ListView::isSubtreeCollapsed(SCRef sha) const {
+
+	return lp->isSubtreeCollapsed(sha);
 }
 
 bool ListView::isCollapseChains() const {
@@ -386,6 +407,15 @@ void ListView::mousePressEvent(QMouseEvent* e) {
 	if (e->button() == Qt::RightButton && filterRightButtonPressed(e))
 		return; // filtered out
 
+	if (e->button() == Qt::LeftButton) {
+		QModelIndex idx = indexAt(e->pos());
+		if (idx.isValid() && lp->subtreeHiddenCountAt(idx.row()) > 0 && idx.column() == GRAPH_COL) {
+			int newRow = lp->toggleSubtreeAt(idx.row());
+			if (newRow >= 0)
+				setCurrentIndex(model()->index(newRow, 0));
+			return;
+		}
+	}
 	if (e->button() == Qt::LeftButton && lp->isCollapseChains()) {
 		QModelIndex idx = indexAt(e->pos());
 		if (idx.isValid() && lp->isChainRow(idx.row())) {
@@ -1223,6 +1253,40 @@ void ListViewDelegate::paintLog(QPainter* p, const QStyleOptionViewItem& opt,
 	if (diffTargetRow == row)
 		p->fillRect(opt.rect, LIGHT_BLUE);
 
+	int subHits = lp->subtreeHiddenCountAt(row);
+	if (subHits > 0) {
+		QStyleOptionViewItem newOpt(opt);
+		int tagW = 0;
+		QPixmap* pm = getTagMarks(r->sha(), opt);
+		if (pm) {
+			p->drawPixmap(newOpt.rect.x(), newOpt.rect.y() + 1, *pm);
+			tagW = static_cast<int>(pm->width() / dpr());
+			newOpt.rect.adjust(tagW, 0, 0, 0);
+			delete pm;
+		}
+		QString badge = QString("+%1").arg(subHits);
+		QFont bFont = opt.font;
+		bFont.setBold(true);
+		QFontMetrics fm(bFont);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 11, 0)
+		int bw = fm.horizontalAdvance(badge) + 10;
+#else
+		int bw = fm.width(badge) + 10;
+#endif
+		QRect br(newOpt.rect.x() + 2, newOpt.rect.y() + 2, bw, newOpt.rect.height() - 4);
+		p->save();
+		p->setFont(bFont);
+		p->setPen(opt.palette.color(QPalette::Highlight));
+		p->setBrush(opt.palette.color(QPalette::Button));
+		p->drawRoundedRect(br, 3, 3);
+		p->setPen(opt.palette.color(QPalette::Highlight));
+		p->drawText(br, Qt::AlignCenter, badge);
+		p->restore();
+		newOpt.rect.adjust(bw + 6, 0, 0, 0);
+		QItemDelegate::paint(p, newOpt, index);
+		return;
+	}
+
 	if (const ChainSpan* span = lp->chainAt(row)) {
 		QStyleOptionViewItem newOpt(opt);
 		int tagW = 0;
@@ -1497,12 +1561,18 @@ void ListViewProxy::onSourceModelReset() {
 	sourceToChain.clear();
 	chainExpanded.clear();
 	compactLanes.clear();
+	hiddenBySubtree.clear();
+	subtreeHiddenCount.clear();
+	subtreeBaseSha.clear();
 }
 
 void ListViewProxy::onTreeIndexed() {
 
-	if (chainsCollapsed) {
-		rebuildChainIndex();
+	if (chainsCollapsed || !collapsedSubtrees.isEmpty()) {
+		if (chainsCollapsed)
+			rebuildChainIndex();
+		if (!collapsedSubtrees.isEmpty())
+			rebuildSubtreeIndex();
 		invalidateFilter();
 		rebuildCompactLanes();
 	}
@@ -1663,7 +1733,9 @@ void ListViewProxy::setRefViewOpts(const RefViewOpts& opts, bool printEnv, bool 
 void ListViewProxy::rebuildCompactLanes() {
 
 	compactLanes.clear();
-	if (!chainsCollapsed || !sourceModel())
+	if (!chainsCollapsed && collapsedSubtrees.isEmpty())
+		return;
+	if (!sourceModel())
 		return;
 
 	FileHistory* fh = d->model();
@@ -1692,7 +1764,12 @@ void ListViewProxy::rebuildCompactLanes() {
 		CompactLaneNode node;
 		node.sha = r->sha();
 		const ChainSpan* span = chainForSourceRow(sr);
-		if (span && sr == span->startRow) {
+		if (subtreeHiddenCount.contains(node.sha)) {
+			// Subtree root's ancestors are hidden; close its lane here
+			node.parents.clear();
+			node.isBoundary = false;
+			node.isApplied = false;
+		} else if (span && sr == span->startRow) {
 			const Rev* rEnd = fh->revAt(span->endRow);
 			QStringList endParents = rEnd ? rEnd->parents() : r->parents();
 			// Only keep a lane edge if the base commit is immediately below;
@@ -1727,6 +1804,161 @@ const QVector<int>* ListViewProxy::compactLanesAt(int proxyRow) const {
 	if (!chainsCollapsed || proxyRow < 0 || proxyRow >= compactLanes.size())
 		return nullptr;
 	return &compactLanes[proxyRow];
+}
+
+void ListViewProxy::rebuildSubtreeIndex() {
+
+	hiddenBySubtree.clear();
+	subtreeHiddenCount.clear();
+	subtreeBaseSha.clear();
+	if (collapsedSubtrees.isEmpty())
+		return;
+
+	FileHistory* fh = d->model();
+	if (!fh)
+		return;
+
+	const int rows = fh->rowCount();
+	hiddenBySubtree.fill(false, rows);
+
+	for (const QString& rootSha : collapsedSubtrees) {
+		const Rev* root = git->revLookup(rootSha, fh);
+		if (!root)
+			continue;
+
+		// 1. BFS all strict ancestors of rootSha (stop at boundary commits)
+		QSet<QString> subtreeSet;
+		QStringList queue;
+		QString baseSha;
+		for (uint i = 0; i < root->parentsCount(); ++i) {
+			QString pSha(root->parent(i));
+			if (!subtreeSet.contains(pSha)) {
+				subtreeSet.insert(pSha);
+				queue.append(pSha);
+			}
+		}
+		for (int qi = 0; qi < queue.size(); ++qi) {
+			const Rev* cur = git->revLookup(queue[qi], fh);
+			if (!cur)
+				continue;
+			if (cur->isBoundary()) {
+				if (baseSha.isEmpty())
+					baseSha = QString(cur->sha());
+				continue;
+			}
+			for (uint i = 0; i < cur->parentsCount(); ++i) {
+				QString pSha(cur->parent(i));
+				if (!subtreeSet.contains(pSha)) {
+					subtreeSet.insert(pSha);
+					queue.append(pSha);
+				}
+			}
+		}
+
+		// 2. Protect ancestors also reachable from any other branch tip outside subtreeSet
+		QSet<QString> protectedSet;
+		QStringList pQueue;
+		for (int r = 0; r < rows; ++r) {
+			const Rev* rev = fh->revAt(r);
+			if (!rev || rev->isBoundary())
+				continue;
+			QString s(rev->sha());
+			if (s == ZERO_SHA || s == rootSha || subtreeSet.contains(s))
+				continue;
+			if (rev->children.isEmpty() || git->checkRef(rev->sha(), Git::BRANCH | Git::CUR_BRANCH)) {
+				if (!protectedSet.contains(s)) {
+					protectedSet.insert(s);
+					pQueue.append(s);
+				}
+			}
+		}
+		for (int qi = 0; qi < pQueue.size(); ++qi) {
+			const Rev* cur = git->revLookup(pQueue[qi], fh);
+			if (!cur || cur->isBoundary() || QString(cur->sha()) == rootSha)
+				continue;
+			for (uint i = 0; i < cur->parentsCount(); ++i) {
+				QString pSha(cur->parent(i));
+				if (pSha == rootSha)
+					continue; // do not walk through rootSha into its own subtree
+				if (!protectedSet.contains(pSha)) {
+					protectedSet.insert(pSha);
+					pQueue.append(pSha);
+				}
+			}
+		}
+
+		// 3. Hide non-protected strict ancestors (never hide boundary commits)
+		int hiddenCount = 0;
+		for (const QString& s : subtreeSet) {
+			if (protectedSet.contains(s))
+				continue;
+			const Rev* rev = git->revLookup(s, fh);
+			if (!rev || rev->isBoundary())
+				continue;
+			if (rev->orderIdx >= 0 && rev->orderIdx < rows && !hiddenBySubtree[rev->orderIdx]) {
+				hiddenBySubtree[rev->orderIdx] = true;
+				++hiddenCount;
+			}
+		}
+		subtreeHiddenCount.insert(rootSha, hiddenCount);
+		if (!baseSha.isEmpty())
+			subtreeBaseSha.insert(rootSha, baseSha);
+	}
+}
+
+int ListViewProxy::subtreeHiddenCountAt(int proxyRow, QString* baseShaOut) const {
+
+	if (collapsedSubtrees.isEmpty() || !sourceModel() || proxyRow < 0)
+		return 0;
+
+	QModelIndex srcIdx = mapToSource(index(proxyRow, 0));
+	if (!srcIdx.isValid())
+		return 0;
+
+	QString sha = d->model()->sha(srcIdx.row());
+	if (!subtreeHiddenCount.contains(sha))
+		return 0;
+
+	if (baseShaOut)
+		*baseShaOut = subtreeBaseSha.value(sha);
+	return subtreeHiddenCount.value(sha);
+}
+
+int ListViewProxy::toggleSubtreeAt(int proxyRow) {
+
+	ListView* lv = static_cast<ListView*>(parent());
+	FileHistory* fh = d->model();
+	if (!fh || proxyRow < 0)
+		return -1;
+
+	QString sha = lv->sha(proxyRow);
+	if (sha.isEmpty() || sha == ZERO_SHA)
+		return -1;
+
+	if (collapsedSubtrees.contains(sha))
+		collapsedSubtrees.remove(sha);
+	else
+		collapsedSubtrees.insert(sha);
+
+	if (!collapsedSubtrees.isEmpty() || chainsCollapsed || filterActive) {
+		if (!sourceModel())
+			setSourceModel(fh);
+		lv->setModel(this);
+		rebuildSubtreeIndex();
+		if (chainsCollapsed)
+			rebuildChainIndex();
+		invalidateFilter();
+		rebuildCompactLanes();
+		return lv->row(sha);
+	}
+
+	hiddenBySubtree.clear();
+	subtreeHiddenCount.clear();
+	subtreeBaseSha.clear();
+	compactLanes.clear();
+	lv->setModel(fh);
+	setSourceModel(NULL);
+	return lv->row(sha);
 }
 
 void ListViewProxy::rebuildChainIndex() {
@@ -1965,6 +2197,9 @@ int ListViewProxy::chainMatchCount(const ChainSpan& span) const {
 bool ListViewProxy::filterAcceptsRow(int source_row, const QModelIndex&) const {
 
 	if (isParallelSearch)
+		return false;
+
+	if (source_row >= 0 && source_row < hiddenBySubtree.size() && hiddenBySubtree[source_row])
 		return false;
 
 	if (isHiddenByChain(source_row))

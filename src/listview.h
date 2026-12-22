@@ -47,6 +47,8 @@ public:
 	const QString& selectedRefName() const {return lastRefName;}
 	void markDiffToSha(SCRef sha);
 	bool isCollapseChains() const;
+	void toggleCollapseSubtree();
+	bool isSubtreeCollapsed(SCRef sha) const;
 	void setRefViewOpts(const RefViewOpts& opts, bool printEnv = false, bool save = false);
 	const RefViewOpts& getRefViewOpts() const;
 
@@ -66,6 +68,7 @@ public slots:
 	void on_keyUp();
 	void on_keyDown();
 	void on_toggleCollapseChains();
+	void on_toggleCollapseSubtree();
 
 protected:
 	virtual void mousePressEvent(QMouseEvent* e);
@@ -177,6 +180,9 @@ public:
 	const RefViewOpts& getRefViewOpts() const { return viewOpts; }
 	bool isChainRow(int proxyRow) const;
 	const ChainSpan* chainAt(int proxyRow) const;
+	int subtreeHiddenCountAt(int proxyRow, QString* baseShaOut = nullptr) const;
+	bool isSubtreeCollapsed(SCRef sha) const { return collapsedSubtrees.contains(sha); }
+	int toggleSubtreeAt(int proxyRow);
 	int chainMatchCount(const ChainSpan& span) const;
 	bool chainBaseInfo(const ChainSpan& span, QString* labelOut, QString* shaOut, QString* subjectOut = nullptr) const;
 	const QVector<int>* compactLanesAt(int proxyRow) const;
@@ -194,6 +200,7 @@ private slots:
 private:
 	void clearWorker();
 	void rebuildChainIndex();
+	void rebuildSubtreeIndex();
 	void rebuildCompactLanes();
 	const ChainSpan* chainForSourceRow(int sourceRow) const;
 	bool isHiddenByChain(int sourceRow) const;
@@ -213,6 +220,10 @@ private:
 	QVector<bool> chainExpanded;
 	QVector<QVector<int>> compactLanes;
 	QSet<QString> expandedChains;
+	QSet<QString> collapsedSubtrees;
+	QHash<QString, int> subtreeHiddenCount;
+	QHash<QString, QString> subtreeBaseSha;
+	QVector<bool> hiddenBySubtree;
 	RefViewOpts viewOpts;
 #if QT_VERSION >= 0x060000
 	QRegularExpression filter;

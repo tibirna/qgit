@@ -1563,6 +1563,7 @@ void MainImpl::doContexPopup(SCRef sha) {
 	QAction* hideTagsAct = nullptr;
 	QAction* hideBranchesAct = nullptr;
 	QAction* collapseChainsAct = nullptr;
+	QAction* collapseSubtreeAct = nullptr;
 	QAction* hideRefsAct = nullptr;
 	QAction* allowRefsAct = nullptr;
 	QAction* printOptsAct = nullptr;
@@ -1722,6 +1723,10 @@ void MainImpl::doContexPopup(SCRef sha) {
 			collapseChainsAct->setChecked(revLv->isCollapseChains());
 			collapseChainsAct->setData("ViewAction");
 
+			bool subCol = revLv->isSubtreeCollapsed(sha);
+			collapseSubtreeAct = viewOptsMenu.addAction(subCol ? "Expand subtree (Shift+C)" : "Collapse subtree (Shift+C)");
+			collapseSubtreeAct->setData("ViewAction");
+
 			viewOptsMenu.addSeparator();
 
 			hideRefsAct = viewOptsMenu.addAction("Hidden ref globs...");
@@ -1759,6 +1764,8 @@ void MainImpl::doContexPopup(SCRef sha) {
 			revLv->setRefViewOpts(opts, true, true);
 		} else if (chosen == collapseChainsAct) {
 			revLv->on_toggleCollapseChains();
+		} else if (chosen == collapseSubtreeAct) {
+			revLv->toggleCollapseSubtree();
 		} else if (toggleGlobActs.contains(chosen)) {
 			QString glob = toggleGlobActs.value(chosen);
 			if (opts.hideGlobs.contains(glob))
