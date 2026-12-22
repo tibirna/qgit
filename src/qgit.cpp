@@ -16,7 +16,6 @@
 	#include <iostream>
 #endif
 #include "config.h" // defines PACKAGE_VERSION
-#include "chaincollapse.h"
 #include "common.h"
 #include "mainimpl.h"
 
@@ -49,9 +48,11 @@ int main(int argc, char* argv[]) {
 		"  --hide-branches / --show-branches Hide/show non-current local branches\n"
 		"  --hide=<glob>                     Hide refs matching glob\n"
 		"  --allow=<glob>                    Unhide refs matching glob (overrides hide)\n"
-		"  --1st=<commit>                    Truncate history before <commit> (inclusive)\n"
+		"  --1st=<commit>                    Truncate history before <commit> (0=full, N=-nN, ~N=HEAD~N)\n"
+		"  -o                                With --1st, step back one commit (~1) to include <commit>\n"
+		"  --snapshot=<file.png>             Save window snapshot after load and exit (also SIGUSR1)\n"
 		"  --collapse-chains / --no-collapse-chains\n"
-		"                                    Collapse linear commit runs into A..B");
+		"                                    Collapse linear commit runs into +N");
 	parser.addPositionalArgument("git-log-args",
 		"Arguments forwarded to \"git log\"; for example:\n"
 		"   qgit --no-merges\n"

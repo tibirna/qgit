@@ -23,7 +23,8 @@ struct RefViewOpts {
 	bool collapseChains = false;
 	QStringList hideGlobs;  // --hide=<glob>
 	QStringList allowGlobs; // --allow=<glob> (overrides hides; no bash '!' needed)
-	QString firstCommit;    // --1st=<commit> (forwards ^<commit>~1 to git log)
+	QString firstCommit;    // --1st=<commit> (forwards ^<commit> to git log)
+	bool firstOlder = false;// -o (with --1st, step back by ~1)
 
 	void loadSettings();
 	void saveSettings() const;

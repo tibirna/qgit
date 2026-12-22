@@ -129,6 +129,8 @@ void RefViewOpts::parseArgs(const QStringList& args, QStringList* remaining) {
 			firstCommit = args[++i].trimmed();
 		} else if (a.startsWith("--1st=")) {
 			firstCommit = a.mid(6).trimmed();
+		} else if (a == "-o") {
+			firstOlder = true;
 		} else if (remaining) {
 			remaining->append(a);
 		}
@@ -166,6 +168,8 @@ QString RefViewOpts::toArgsString() const {
 	}
 	if (!firstCommit.isEmpty())
 		parts.append(QString("--1st=%1").arg(firstCommit));
+	if (firstOlder)
+		parts.append("-o");
 	return parts.join(' ');
 }
 
