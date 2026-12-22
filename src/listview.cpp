@@ -480,7 +480,8 @@ void ListView::mousePressEvent(QMouseEvent* e) {
 			if (idx.column() == LOG_COL) {
 				int tagW = 0;
 				ListViewDelegate* lvd = static_cast<ListViewDelegate*>(itemDelegate());
-				QPixmap* pm = lvd->getTagMarks(fh->revAt(lp->mapToSource(idx).row())->sha(), QStyleOptionViewItem());
+				const Rev* r = fh->revAt(lp->mapToSource(idx).row());
+				QPixmap* pm = r ? lvd->getTagMarks(r->sha(), QStyleOptionViewItem()) : nullptr;
 				if (pm) {
 					tagW = static_cast<int>(pm->width() / lvd->dpr());
 					delete pm;
@@ -1669,6 +1670,7 @@ ListViewProxy::ListViewProxy(QObject* p, Domain * dm, Git * g) : QSortFilterProx
 	hasSearchResults = false;
 	filterActive = false;
 	chainsCollapsed = false;
+	hiddenByRefCount = 0;
 	worker = NULL;
 	workerThread = NULL;
 	viewOpts = RefViewOpts::loadEffective(qApp->arguments().mid(1));
@@ -1696,17 +1698,43 @@ void ListViewProxy::onSourceModelReset() {
 	hiddenBySubtree.clear();
 	subtreeHiddenCount.clear();
 	subtreeBaseSha.clear();
+	hiddenByRef.clear();
+	hiddenByRefCount = 0;
+}
+
+bool ListViewProxy::hasActiveRefHides() const {
+
+	return viewOpts.hideTags || viewOpts.hideRemotes ||
+	       viewOpts.hideBranches || !viewOpts.hideGlobs.isEmpty();
+}
+
+bool ListViewProxy::needsProxy() const {
+
+	return chainsCollapsed || !collapsedSubtrees.isEmpty() ||
+	       hiddenByRefCount > 0 || filterActive;
 }
 
 void ListViewProxy::onTreeIndexed() {
 
-	if (chainsCollapsed || !collapsedSubtrees.isEmpty()) {
+	bool needRef = hasActiveRefHides();
+	if (chainsCollapsed || !collapsedSubtrees.isEmpty() || needRef || hiddenByRefCount > 0) {
+		rebuildHiddenRefCommits();
 		if (chainsCollapsed)
 			rebuildChainIndex();
 		if (!collapsedSubtrees.isEmpty())
 			rebuildSubtreeIndex();
-		invalidateFilter();
-		rebuildCompactLanes();
+		ListView* lv = static_cast<ListView*>(parent());
+		FileHistory* fh = d->model();
+		if (needsProxy()) {
+			if (!sourceModel() && fh)
+				setSourceModel(fh);
+			lv->setModel(this);
+			invalidateFilter();
+			rebuildCompactLanes();
+		} else if (sourceModel()) {
+			lv->setModel(fh);
+			setSourceModel(NULL);
+		}
 	}
 }
 
@@ -1785,7 +1813,7 @@ void ListViewProxy::onSearchFinished(const ShaSet& results) {
 	lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
 
 	isHighLight = h;
-	if (chainsCollapsed)
+	if (chainsCollapsed || !collapsedSubtrees.isEmpty() || hiddenByRefCount > 0)
 		rebuildCompactLanes();
 
 	clearWorker();
@@ -1852,20 +1880,33 @@ void ListViewProxy::setRefViewOpts(const RefViewOpts& opts, bool printEnv, bool 
 	if (printEnv)
 		viewOpts.printEnvToStderr();
 
+	rebuildHiddenRefCommits();
+
 	bool wantCollapse = viewOpts.collapseChains;
 	if (wantCollapse != chainsCollapsed) {
 		setCollapseChains(wantCollapse);
-	} else if (chainsCollapsed) {
-		rebuildChainIndex();
+	} else if (needsProxy()) {
+		ListView* lv = static_cast<ListView*>(parent());
+		FileHistory* fh = d->model();
+		if (!sourceModel() && fh)
+			setSourceModel(fh);
+		lv->setModel(this);
+		if (chainsCollapsed)
+			rebuildChainIndex();
 		invalidateFilter();
 		rebuildCompactLanes();
+	} else if (sourceModel()) {
+		ListView* lv = static_cast<ListView*>(parent());
+		FileHistory* fh = d->model();
+		lv->setModel(fh);
+		setSourceModel(NULL);
 	}
 }
 
 void ListViewProxy::rebuildCompactLanes() {
 
 	compactLanes.clear();
-	if (!chainsCollapsed && collapsedSubtrees.isEmpty())
+	if (!chainsCollapsed && collapsedSubtrees.isEmpty() && hiddenByRefCount == 0)
 		return;
 	if (!sourceModel())
 		return;
@@ -1950,9 +1991,129 @@ void ListViewProxy::rebuildCompactLanes() {
 
 const QVector<int>* ListViewProxy::compactLanesAt(int proxyRow) const {
 
-	if (!chainsCollapsed || proxyRow < 0 || proxyRow >= compactLanes.size())
+	if ((!chainsCollapsed && collapsedSubtrees.isEmpty() && hiddenByRefCount == 0) ||
+	    proxyRow < 0 || proxyRow >= compactLanes.size())
 		return nullptr;
 	return &compactLanes[proxyRow];
+}
+
+void ListViewProxy::rebuildHiddenRefCommits() {
+
+	hiddenByRef.clear();
+	hiddenByRefCount = 0;
+	if (!hasActiveRefHides())
+		return;
+
+	FileHistory* fh = d->model();
+	if (!fh)
+		return;
+
+	const int rows = fh->rowCount();
+	if (rows <= 0)
+		return;
+
+	const uint types[] = { Git::BRANCH, Git::RMT_BRANCH, Git::TAG, Git::REF };
+	QString curBrn = git->getCurrentBranchName();
+	QSet<QString> hiddenSet;
+	QStringList hiddenQueue;
+	QSet<QString> visibleSet;
+	QStringList visibleQueue;
+
+	for (int r = 0; r < rows; ++r) {
+		const Rev* rev = fh->revAt(r);
+		if (!rev || rev->isBoundary())
+			continue;
+		QString s(rev->sha());
+		if (s == ZERO_SHA)
+			continue;
+		uint rt = git->checkRef(rev->sha(), Git::ANY_REF);
+		if (rt) {
+			bool hasVis = (curBrn.isEmpty() && rev->children.isEmpty()) ||
+			              (git->checkRef(rev->sha(), Git::CUR_BRANCH) != 0);
+			bool hasAny = false;
+			if (!hasVis) {
+				for (uint t : types) {
+					if (!(rt & t))
+						continue;
+					QStringList names = git->getRefNames(rev->sha(), t);
+					for (const QString& name : names) {
+						hasAny = true;
+						bool isCur = (t == Git::BRANCH && name == curBrn);
+						if (!isRefHidden(name, t, viewOpts, isCur)) {
+							hasVis = true;
+							break;
+						}
+					}
+					if (hasVis)
+						break;
+				}
+			}
+			if (hasVis) {
+				if (!visibleSet.contains(s)) {
+					visibleSet.insert(s);
+					visibleQueue.append(s);
+				}
+			} else if (hasAny) {
+				if (!hiddenSet.contains(s)) {
+					hiddenSet.insert(s);
+					hiddenQueue.append(s);
+				}
+			}
+		} else if (rev->children.isEmpty()) {
+			// Detached HEAD or unlabelled tip: keep it and its ancestors visible.
+			if (!visibleSet.contains(s)) {
+				visibleSet.insert(s);
+				visibleQueue.append(s);
+			}
+		}
+	}
+
+	if (hiddenQueue.isEmpty())
+		return;
+
+	// 1. Collect all commits reachable from hidden ref tips.
+	for (int qi = 0; qi < hiddenQueue.size(); ++qi) {
+		const Rev* cur = git->revLookup(hiddenQueue[qi], fh);
+		if (!cur || cur->isBoundary())
+			continue;
+		for (uint i = 0; i < cur->parentsCount(); ++i) {
+			QString pSha(cur->parent(i));
+			if (!hiddenSet.contains(pSha)) {
+				hiddenSet.insert(pSha);
+				hiddenQueue.append(pSha);
+			}
+		}
+	}
+
+	// 2. Protect commits also reachable from any visible ref tip or unlabelled tip.
+	for (int qi = 0; qi < visibleQueue.size(); ++qi) {
+		const Rev* cur = git->revLookup(visibleQueue[qi], fh);
+		if (!cur || cur->isBoundary())
+			continue;
+		for (uint i = 0; i < cur->parentsCount(); ++i) {
+			QString pSha(cur->parent(i));
+			if (!visibleSet.contains(pSha)) {
+				visibleSet.insert(pSha);
+				visibleQueue.append(pSha);
+			}
+		}
+	}
+
+	// 3. Mark commits reachable solely from hidden refs (never hide boundaries).
+	hiddenByRef.fill(false, rows);
+	for (const QString& s : hiddenSet) {
+		if (visibleSet.contains(s))
+			continue;
+		const Rev* rev = git->revLookup(s, fh);
+		if (!rev || rev->isBoundary())
+			continue;
+		if (rev->orderIdx >= 0 && rev->orderIdx < rows && !hiddenByRef[rev->orderIdx]) {
+			hiddenByRef[rev->orderIdx] = true;
+			++hiddenByRefCount;
+		}
+	}
+	if (hiddenByRefCount == 0)
+		hiddenByRef.clear();
 }
 
 void ListViewProxy::rebuildSubtreeIndex() {
@@ -2089,7 +2250,7 @@ int ListViewProxy::toggleSubtreeAt(int proxyRow) {
 	else
 		collapsedSubtrees.insert(sha);
 
-	if (!collapsedSubtrees.isEmpty() || chainsCollapsed || filterActive) {
+	if (needsProxy()) {
 		if (!sourceModel())
 			setSourceModel(fh);
 		lv->setModel(this);
@@ -2306,12 +2467,13 @@ void ListViewProxy::setCollapseChains(bool on) {
 		chains.clear();
 		sourceToChain.clear();
 		chainExpanded.clear();
-		compactLanes.clear();
-		if (!filterActive) {
+		if (!needsProxy()) {
+			compactLanes.clear();
 			lv->setModel(fh);
 			setSourceModel(NULL);
 		} else {
 			invalidateFilter();
+			rebuildCompactLanes();
 		}
 	}
 	lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
@@ -2442,6 +2604,9 @@ bool ListViewProxy::filterAcceptsRow(int source_row, const QModelIndex&) const {
 	if (isParallelSearch)
 		return false;
 
+	if (source_row >= 0 && source_row < hiddenByRef.size() && hiddenByRef[source_row])
+		return false;
+
 	if (source_row >= 0 && source_row < hiddenBySubtree.size() && hiddenBySubtree[source_row])
 		return false;
 
@@ -2492,7 +2657,7 @@ int ListViewProxy::setFilter(bool isOn, bool h, SCRef fl, int cn, ShaSet* s) {
 	SCRef cur = lv->sha(lv->currentIndex().row());
 
 	if (!isOn) {
-		if (!chainsCollapsed) {
+		if (!needsProxy()) {
 			lv->setModel(fh);
 			setSourceModel(NULL);
 		} else {
@@ -2511,6 +2676,8 @@ int ListViewProxy::setFilter(bool isOn, bool h, SCRef fl, int cn, ShaSet* s) {
 		else
 			invalidateFilter();
 		lv->setModel(this);
+		if (chainsCollapsed || !collapsedSubtrees.isEmpty() || hiddenByRefCount > 0)
+			rebuildCompactLanes();
 		lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
 		return rowCount();
 	}

@@ -204,7 +204,10 @@ private:
 	void clearWorker();
 	void rebuildChainIndex();
 	void rebuildSubtreeIndex();
+	void rebuildHiddenRefCommits();
 	void rebuildCompactLanes();
+	bool hasActiveRefHides() const;
+	bool needsProxy() const;
 	const ChainSpan* chainForSourceRow(int sourceRow) const;
 	bool isHiddenByChain(int sourceRow) const;
 	bool isMatch(int row) const;
@@ -227,6 +230,8 @@ private:
 	QHash<QString, int> subtreeHiddenCount;
 	QHash<QString, QString> subtreeBaseSha;
 	QVector<bool> hiddenBySubtree;
+	QVector<bool> hiddenByRef;
+	int hiddenByRefCount;
 	RefViewOpts viewOpts;
 #if QT_VERSION >= 0x060000
 	QRegularExpression filter;
