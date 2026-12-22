@@ -180,6 +180,7 @@ public:
 	const RefViewOpts& getRefViewOpts() const { return viewOpts; }
 	bool isChainRow(int proxyRow) const;
 	const ChainSpan* chainAt(int proxyRow) const;
+	const ChainSpan* expandedChainAt(int proxyRow) const;
 	int subtreeHiddenCountAt(int proxyRow, QString* baseShaOut = nullptr) const;
 	bool isSubtreeCollapsed(SCRef sha) const { return collapsedSubtrees.contains(sha); }
 	int toggleSubtreeAt(int proxyRow);

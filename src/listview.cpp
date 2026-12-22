@@ -409,15 +409,41 @@ void ListView::mousePressEvent(QMouseEvent* e) {
 
 	if (e->button() == Qt::LeftButton) {
 		QModelIndex idx = indexAt(e->pos());
-		if (idx.isValid() && lp->subtreeHiddenCountAt(idx.row()) > 0 && idx.column() == GRAPH_COL) {
-			int newRow = lp->toggleSubtreeAt(idx.row());
-			if (newRow >= 0)
-				setCurrentIndex(model()->index(newRow, 0));
-			return;
+		if (idx.isValid() && lp->subtreeHiddenCountAt(idx.row()) > 0) {
+			if (idx.column() == GRAPH_COL || idx.column() == LOG_COL) {
+				int newRow = lp->toggleSubtreeAt(idx.row());
+				if (newRow >= 0)
+					setCurrentIndex(model()->index(newRow, 0));
+				return;
+			}
 		}
 	}
 	if (e->button() == Qt::LeftButton && lp->isCollapseChains()) {
 		QModelIndex idx = indexAt(e->pos());
+		if (idx.isValid() && lp->expandedChainAt(idx.row())) {
+			if (idx.column() == GRAPH_COL) {
+				int newRow = lp->toggleChainAt(idx.row());
+				if (newRow >= 0)
+					setCurrentIndex(model()->index(newRow, 0));
+				return;
+			}
+			if (idx.column() == LOG_COL) {
+				int tagW = 0;
+				ListViewDelegate* lvd = static_cast<ListViewDelegate*>(itemDelegate());
+				QPixmap* pm = lvd->getTagMarks(fh->revAt(lp->mapToSource(idx).row())->sha(), QStyleOptionViewItem());
+				if (pm) {
+					tagW = static_cast<int>(pm->width() / lvd->dpr());
+					delete pm;
+				}
+				int dx = e->pos().x() - visualRect(idx).x();
+				if (dx >= tagW && dx < tagW + 26) {
+					int newRow = lp->toggleChainAt(idx.row());
+					if (newRow >= 0)
+						setCurrentIndex(model()->index(newRow, 0));
+					return;
+				}
+			}
+		}
 		if (idx.isValid() && lp->isChainRow(idx.row())) {
 			const ChainSpan* span = lp->chainAt(idx.row());
 			if (span && idx.column() == LOG_COL) {
@@ -1363,6 +1389,40 @@ void ListViewDelegate::paintLog(QPainter* p, const QStyleOptionViewItem& opt,
 		return;
 	}
 
+	if (lp->expandedChainAt(row)) {
+		QStyleOptionViewItem newOpt(opt);
+		QPixmap* pm = getTagMarks(r->sha(), newOpt);
+		if (pm) {
+			p->drawPixmap(newOpt.rect.x(), newOpt.rect.y() + 1, *pm);
+			newOpt.rect.adjust(static_cast<int>(pm->width() / dpr()), 0, 0, 0);
+			delete pm;
+		}
+		QString glyph("<");
+		QFont bFont = opt.font;
+		bFont.setBold(true);
+		QFontMetrics fm(bFont);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 11, 0)
+		int bw = fm.horizontalAdvance(glyph) + 10;
+#else
+		int bw = fm.width(glyph) + 10;
+#endif
+		QRect br(newOpt.rect.x() + 2, newOpt.rect.y() + 2, bw, newOpt.rect.height() - 4);
+		p->save();
+		p->setFont(bFont);
+		p->setPen(opt.palette.color(QPalette::Mid));
+		p->setBrush(opt.palette.color(QPalette::Button));
+		p->drawRoundedRect(br, 3, 3);
+		p->setPen(opt.palette.color(QPalette::ButtonText));
+		p->drawText(br, Qt::AlignCenter, glyph);
+		p->restore();
+		newOpt.rect.adjust(bw + 6, 0, 0, 0);
+
+		if (lp->isHighlighted(row))
+			newOpt.font.setBold(true);
+		QItemDelegate::paint(p, newOpt, index);
+		return;
+	}
+
 	bool isHighlighted = lp->isHighlighted(row);
 	QPixmap* pm = getTagMarks(r->sha(), opt);
 
@@ -2120,6 +2180,27 @@ const ChainSpan* ListViewProxy::chainAt(int proxyRow) const {
 
 	const ChainSpan* span = chainForSourceRow(srcIdx.row());
 	return (span && srcIdx.row() == span->startRow) ? span : nullptr;
+}
+
+const ChainSpan* ListViewProxy::expandedChainAt(int proxyRow) const {
+
+	if (!chainsCollapsed || !sourceModel() || proxyRow < 0)
+		return nullptr;
+
+	QModelIndex srcIdx = mapToSource(index(proxyRow, 0));
+	if (!srcIdx.isValid())
+		return nullptr;
+
+	int srcRow = srcIdx.row();
+	if (srcRow < 0 || srcRow >= sourceToChain.size())
+		return nullptr;
+
+	int ci = sourceToChain[srcRow];
+	if (ci < 0 || ci >= chains.size() || !chainExpanded[ci])
+		return nullptr;
+
+	const ChainSpan& span = chains[ci];
+	return (srcRow == span.startRow) ? &span : nullptr;
 }
 
 int ListViewProxy::toggleChainAt(int proxyRow) {
