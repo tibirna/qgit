@@ -154,6 +154,7 @@ public:
 signals:
 	void newRevsAdded(const FileHistory*, const QVector<ShaString>&);
 	void loadCompleted(const FileHistory*, const QString&);
+	void treeIndexed();
 	void cancelLoading(const FileHistory*);
 	void cancelAllProcesses();
 	void annotateReady(Annotate*, bool, const QString&);

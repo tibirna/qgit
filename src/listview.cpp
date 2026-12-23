@@ -16,6 +16,8 @@
 #include <QDrag>
 #include <QUrl>
 #include <QSettings>
+#include <QThread>
+#include <QTimer>
 #include "FileHistory.h"
 #include "domain.h"
 #include "mainimpl.h"
@@ -51,9 +53,16 @@ void ListView::setup(Domain* dm, Git* g) {
 
 	setupGeometry(); // after setting delegate
 
+	if (lp->getRefViewOpts().collapseChains)
+		lp->setCollapseChains(true);
+
 	// shortcuts are activated only if widget is visible, this is good
 	new QShortcut(Qt::Key_Up,   this, SLOT(on_keyUp()));
 	new QShortcut(Qt::Key_Down, this, SLOT(on_keyDown()));
+	new QShortcut(Qt::Key_C,    this, SLOT(on_toggleCollapseChains()));
+	new QShortcut(Qt::SHIFT | Qt::Key_C, this, SLOT(on_toggleCollapseSubtree()));
+	new QShortcut(Qt::SHIFT | Qt::Key_Right, this, SLOT(on_shiftRight()));
+	new QShortcut(Qt::SHIFT | Qt::Key_Left,  this, SLOT(on_shiftLeft()));
 
 	connect(lvd, SIGNAL(updateView()), viewport(), SLOT(update()));
 
@@ -176,6 +185,97 @@ void ListView::on_keyDown() {
 	QModelIndex idx = indexBelow(currentIndex());
 	if (idx.isValid())
 		setCurrentIndex(idx);
+}
+
+void ListView::on_toggleCollapseChains() {
+
+	RefViewOpts opts = lp->getRefViewOpts();
+	opts.collapseChains = !opts.collapseChains;
+	lp->setRefViewOpts(opts, true);
+}
+
+void ListView::on_toggleCollapseSubtree() {
+
+	toggleCollapseSubtree();
+}
+
+void ListView::toggleCollapseSubtree() {
+
+	QModelIndex cur = currentIndex();
+	if (!cur.isValid())
+		return;
+	int newRow = lp->toggleSubtreeAt(cur.row());
+	if (newRow >= 0)
+		setCurrentIndex(model()->index(newRow, 0));
+}
+
+bool ListView::isSubtreeCollapsed(SCRef sha) const {
+
+	return lp->isSubtreeCollapsed(sha);
+}
+
+void ListView::on_shiftRight() {
+
+	QModelIndex cur = currentIndex();
+	if (!cur.isValid())
+		return;
+	int r = cur.row();
+	// Expand collapsed subtree first if applicable
+	if (lp->subtreeHiddenCountAt(r) > 0) {
+		int newRow = lp->toggleSubtreeAt(r);
+		if (newRow >= 0)
+			setCurrentIndex(model()->index(newRow, 0));
+		return;
+	}
+	// Expand collapsed linear chain or merge bubble
+	if (lp->isChainRow(r)) {
+		int newRow = lp->toggleChainAt(r);
+		if (newRow >= 0)
+			setCurrentIndex(model()->index(newRow, 0));
+	}
+}
+
+void ListView::on_shiftLeft() {
+
+	QModelIndex cur = currentIndex();
+	if (!cur.isValid())
+		return;
+	int r = cur.row();
+	// Collapse expanded linear chain or merge bubble if on any row inside it
+	if (lp->isCollapseChains()) {
+		if (lp->isChainRow(r))
+			return;
+		if (lp->expandedChainAt(r)) {
+			int newRow = lp->toggleChainAt(r);
+			if (newRow >= 0)
+				setCurrentIndex(model()->index(newRow, 0));
+			return;
+		}
+		int newRow = lp->toggleChainAt(r);
+		if (newRow >= 0) {
+			setCurrentIndex(model()->index(newRow, 0));
+			return;
+		}
+	}
+	// Otherwise toggle subtree collapse on the selected commit
+	if (lp->subtreeHiddenCountAt(r) == 0)
+		toggleCollapseSubtree();
+}
+
+bool ListView::isCollapseChains() const {
+
+	return lp->isCollapseChains();
+}
+
+void ListView::setRefViewOpts(const RefViewOpts& opts, bool printEnv, bool save) {
+
+	lp->setRefViewOpts(opts, printEnv, save);
+	viewport()->update();
+}
+
+const RefViewOpts& ListView::getRefViewOpts() const {
+
+	return lp->getRefViewOpts();
 }
 
 void ListView::on_changeFont(const QFont& f) {
@@ -319,13 +419,148 @@ bool ListView::filterRightButtonPressed(QMouseEvent* e) {
 	return false;
 }
 
+static QString chainSummaryText(FileHistory*, const ChainSpan&) {
+
+	// Keep collapsed rows compact: [branch] [+N] --> <base>
+	return QString();
+}
+
+static QRect chainBaseLinkRect(const QRect& cellRect, const QFont& baseFont,
+                               const QString& badge, const QString& summary,
+                               const QString& baseLink, int tagWidth = 0) {
+
+	QFont bFont = baseFont;
+	bFont.setBold(true);
+	QFontMetrics bfm(bFont);
+	QFont sFont = baseFont;
+	sFont.setItalic(true);
+	QFontMetrics sfm(sFont);
+	QFont lFont = baseFont;
+	lFont.setUnderline(true);
+	QFontMetrics lfm(lFont);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 11, 0)
+	int bw = bfm.horizontalAdvance(badge) + 10;
+	int sw = summary.isEmpty() ? 0 : sfm.horizontalAdvance(summary) + 10;
+	int lw = lfm.horizontalAdvance(baseLink);
+#else
+	int bw = bfm.width(badge) + 10;
+	int sw = summary.isEmpty() ? 0 : sfm.width(summary) + 10;
+	int lw = lfm.width(baseLink);
+#endif
+	int lx = cellRect.x() + tagWidth + bw + 6 + sw;
+	return QRect(lx, cellRect.y(), lw + 4, cellRect.height());
+}
+
 void ListView::mousePressEvent(QMouseEvent* e) {
 	lastRefName = refNameAt(e->pos());
 
 	if (e->button() == Qt::RightButton && filterRightButtonPressed(e))
 		return; // filtered out
 
+	if (e->button() == Qt::LeftButton) {
+		QModelIndex idx = indexAt(e->pos());
+		if (idx.isValid() && lp->subtreeHiddenCountAt(idx.row()) > 0) {
+			if (idx.column() == GRAPH_COL || idx.column() == LOG_COL) {
+				int newRow = lp->toggleSubtreeAt(idx.row());
+				if (newRow >= 0)
+					setCurrentIndex(model()->index(newRow, 0));
+				return;
+			}
+		}
+	}
+	if (e->button() == Qt::LeftButton && lp->isCollapseChains()) {
+		QModelIndex idx = indexAt(e->pos());
+		if (idx.isValid() && lp->expandedChainAt(idx.row())) {
+			if (idx.column() == GRAPH_COL) {
+				int newRow = lp->toggleChainAt(idx.row());
+				if (newRow >= 0)
+					setCurrentIndex(model()->index(newRow, 0));
+				return;
+			}
+			if (idx.column() == LOG_COL) {
+				int tagW = 0;
+				ListViewDelegate* lvd = static_cast<ListViewDelegate*>(itemDelegate());
+				const Rev* r = fh->revAt(lp->mapToSource(idx).row());
+				QPixmap* pm = r ? lvd->getTagMarks(r->sha(), QStyleOptionViewItem()) : nullptr;
+				if (pm) {
+					tagW = static_cast<int>(pm->width() / lvd->dpr());
+					delete pm;
+				}
+				int dx = e->pos().x() - visualRect(idx).x();
+				if (dx >= tagW && dx < tagW + 26) {
+					int newRow = lp->toggleChainAt(idx.row());
+					if (newRow >= 0)
+						setCurrentIndex(model()->index(newRow, 0));
+					return;
+				}
+			}
+		}
+		if (idx.isValid() && lp->isChainRow(idx.row())) {
+			const ChainSpan* span = lp->chainAt(idx.row());
+			if (span && idx.column() == LOG_COL) {
+				if (span->isMergeBubble) {
+					int newRow = lp->toggleChainAt(idx.row());
+					if (newRow >= 0)
+						setCurrentIndex(model()->index(newRow, 0));
+					return;
+				}
+				int tagW = 0;
+				ListViewDelegate* lvd = static_cast<ListViewDelegate*>(itemDelegate());
+				const Rev* r = fh->revAt(span->startRow);
+				QPixmap* pm = r ? lvd->getTagMarks(r->sha(), QStyleOptionViewItem()) : nullptr;
+				if (pm) {
+					tagW = static_cast<int>(pm->width() / lvd->dpr());
+					delete pm;
+				}
+				QString baseLabel, baseSha;
+				if (lp->chainBaseInfo(*span, &baseLabel, &baseSha)) {
+					int hits = lp->chainMatchCount(*span);
+					QString badge = (hits > 0)
+					                ? QString("+%1 (%2 hits)").arg(span->count()).arg(hits)
+					                : QString("+%1").arg(span->count());
+					QString summary = chainSummaryText(fh, *span);
+					QString linkText = QString("--> %1").arg(baseLabel);
+					QRect lr = chainBaseLinkRect(visualRect(idx), font(), badge, summary, linkText, tagW);
+					if (lr.contains(e->pos())) {
+						int targetRow = row(baseSha);
+						if (targetRow >= 0) {
+							setCurrentIndex(model()->index(targetRow, 0));
+							return;
+						}
+					}
+				}
+				if (e->pos().x() - visualRect(idx).x() < tagW + 64) {
+					int newRow = lp->toggleChainAt(idx.row());
+					if (newRow >= 0)
+						setCurrentIndex(model()->index(newRow, 0));
+					return;
+				}
+			}
+			if (idx.column() == GRAPH_COL) {
+				int newRow = lp->toggleChainAt(idx.row());
+				if (newRow >= 0)
+					setCurrentIndex(model()->index(newRow, 0));
+				return;
+			}
+		}
+	}
+
 	QTreeView::mousePressEvent(e);
+}
+
+void ListView::mouseDoubleClickEvent(QMouseEvent* e) {
+
+	if (e->button() == Qt::LeftButton && lp->isCollapseChains()) {
+		QModelIndex idx = indexAt(e->pos());
+		if (idx.isValid()) {
+			int newRow = lp->toggleChainAt(idx.row());
+			if (newRow >= 0) {
+				setCurrentIndex(model()->index(newRow, 0));
+				return;
+			}
+		}
+	}
+	QTreeView::mouseDoubleClickEvent(e);
 }
 
 void ListView::mouseReleaseEvent(QMouseEvent* e) {
@@ -1051,12 +1286,13 @@ void ListViewDelegate::paintGraph(QPainter* p, const QStyleOptionViewItem& opt,
 	p->setClipRect(opt.rect, Qt::IntersectClip);
 	p->translate(opt.rect.topLeft());
 
+	const QVector<int>* compact = lp->compactLanesAt(i.row());
 	// calculate lanes
-	if (r->lanes.count() == 0)
+	if (!compact && r->lanes.count() == 0)
 		git->setLane(r->sha(), fh);
 
 	QBrush back = opt.palette.base();
-	const QVector<int>& lanes(r->lanes);
+	const QVector<int>& lanes = compact ? *compact : r->lanes;
 	uint laneNum = lanes.count();
 	uint activeLane = 0;
 	for (uint i = 0; i < laneNum; i++)
@@ -1099,6 +1335,144 @@ void ListViewDelegate::paintLog(QPainter* p, const QStyleOptionViewItem& opt,
 
 	if (diffTargetRow == row)
 		p->fillRect(opt.rect, LIGHT_BLUE);
+
+	int subHits = lp->subtreeHiddenCountAt(row);
+	if (subHits > 0) {
+		QStyleOptionViewItem newOpt(opt);
+		int tagW = 0;
+		QPixmap* pm = getTagMarks(r->sha(), opt);
+		if (pm) {
+			p->drawPixmap(newOpt.rect.x(), newOpt.rect.y() + 1, *pm);
+			tagW = static_cast<int>(pm->width() / dpr());
+			newOpt.rect.adjust(tagW, 0, 0, 0);
+			delete pm;
+		}
+		QString badge = QString("+%1").arg(subHits);
+		QFont bFont = opt.font;
+		bFont.setBold(true);
+		QFontMetrics fm(bFont);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 11, 0)
+		int bw = fm.horizontalAdvance(badge) + 10;
+#else
+		int bw = fm.width(badge) + 10;
+#endif
+		QRect br(newOpt.rect.x() + 2, newOpt.rect.y() + 2, bw, newOpt.rect.height() - 4);
+		p->save();
+		p->setFont(bFont);
+		p->setPen(opt.palette.color(QPalette::Highlight));
+		p->setBrush(opt.palette.color(QPalette::Button));
+		p->drawRoundedRect(br, 3, 3);
+		p->setPen(opt.palette.color(QPalette::Highlight));
+		p->drawText(br, Qt::AlignCenter, badge);
+		p->restore();
+		newOpt.rect.adjust(bw + 6, 0, 0, 0);
+		QItemDelegate::paint(p, newOpt, index);
+		return;
+	}
+
+	if (const ChainSpan* span = lp->chainAt(row)) {
+		QStyleOptionViewItem newOpt(opt);
+		int tagW = 0;
+		QPixmap* pm = getTagMarks(r->sha(), opt);
+		if (pm) {
+			p->drawPixmap(newOpt.rect.x(), newOpt.rect.y() + 1, *pm);
+			tagW = static_cast<int>(pm->width() / dpr());
+			newOpt.rect.adjust(tagW, 0, 0, 0);
+			delete pm;
+		}
+		int hits = lp->chainMatchCount(*span);
+		int cnt = span->hiddenCount();
+		QString prefix;
+		if (span->mergeKind == ChainSpan::SimpleMerge)
+			prefix = QString::fromUtf8("\xe2\x8a\x83 +");
+		else if (span->mergeKind == ChainSpan::CrossMerge)
+			prefix = QString::fromUtf8("\xe2\x8a\x83x +");
+		else if (span->mergeKind == ChainSpan::OctopusMerge)
+			prefix = QString::fromUtf8("\xe2\x8a\x83%1 +").arg(span->parentCount);
+		else
+			prefix = QString("+");
+		QString badge = (hits > 0)
+		                ? QString("%1%2 (%3 hits)").arg(prefix).arg(cnt).arg(hits)
+		                : QString("%1%2").arg(prefix).arg(cnt);
+		QFont bFont = opt.font;
+		bFont.setBold(true);
+		QFontMetrics fm(bFont);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 11, 0)
+		int bw = fm.horizontalAdvance(badge) + 10;
+#else
+		int bw = fm.width(badge) + 10;
+#endif
+		QRect br(newOpt.rect.x() + 2, newOpt.rect.y() + 2, bw, newOpt.rect.height() - 4);
+		p->save();
+		p->setFont(bFont);
+		p->setPen(opt.palette.color(hits > 0 ? QPalette::Highlight : QPalette::Mid));
+		p->setBrush(opt.palette.color(QPalette::Button));
+		p->drawRoundedRect(br, 3, 3);
+		p->setPen(opt.palette.color(hits > 0 ? QPalette::Highlight : QPalette::ButtonText));
+		p->drawText(br, Qt::AlignCenter, badge);
+		p->restore();
+		newOpt.rect.adjust(bw + 6, 0, 0, 0);
+
+		if (span->isMergeBubble) {
+			QItemDelegate::paint(p, newOpt, index);
+			return;
+		}
+
+		newOpt.font.setItalic(true);
+		QItemDelegate::paint(p, newOpt, index);
+
+		QString baseLabel;
+		if (lp->chainBaseInfo(*span, &baseLabel, nullptr)) {
+			QString summary = index.data(Qt::DisplayRole).toString();
+			QString linkText = QString("--> %1").arg(baseLabel);
+			QRect lr = chainBaseLinkRect(opt.rect, opt.font, badge, summary, linkText, tagW);
+			QFont lFont = opt.font;
+			lFont.setUnderline(true);
+			p->save();
+			p->setClipRect(opt.rect, Qt::IntersectClip);
+			p->setFont(lFont);
+			p->setPen(opt.state & QStyle::State_Selected
+			          ? opt.palette.color(QPalette::HighlightedText)
+			          : opt.palette.color(QPalette::Link));
+			p->drawText(lr, Qt::AlignVCenter | Qt::AlignLeft, linkText);
+			p->restore();
+		}
+		return;
+	}
+
+	if (lp->expandedChainAt(row)) {
+		QStyleOptionViewItem newOpt(opt);
+		QPixmap* pm = getTagMarks(r->sha(), newOpt);
+		if (pm) {
+			p->drawPixmap(newOpt.rect.x(), newOpt.rect.y() + 1, *pm);
+			newOpt.rect.adjust(static_cast<int>(pm->width() / dpr()), 0, 0, 0);
+			delete pm;
+		}
+		QString glyph("<");
+		QFont bFont = opt.font;
+		bFont.setBold(true);
+		QFontMetrics fm(bFont);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 11, 0)
+		int bw = fm.horizontalAdvance(glyph) + 10;
+#else
+		int bw = fm.width(glyph) + 10;
+#endif
+		QRect br(newOpt.rect.x() + 2, newOpt.rect.y() + 2, bw, newOpt.rect.height() - 4);
+		p->save();
+		p->setFont(bFont);
+		p->setPen(opt.palette.color(QPalette::Mid));
+		p->setBrush(opt.palette.color(QPalette::Button));
+		p->drawRoundedRect(br, 3, 3);
+		p->setPen(opt.palette.color(QPalette::ButtonText));
+		p->drawText(br, Qt::AlignCenter, glyph);
+		p->restore();
+		newOpt.rect.adjust(bw + 6, 0, 0, 0);
+
+		if (lp->isHighlighted(row))
+			newOpt.font.setBold(true);
+		QItemDelegate::paint(p, newOpt, index);
+		return;
+	}
 
 	bool isHighlighted = lp->isHighlighted(row);
 	QPixmap* pm = getTagMarks(r->sha(), opt);
@@ -1169,12 +1543,19 @@ QPixmap* ListViewDelegate::getTagMarks(SCRef sha, const QStyleOptionViewItem& op
 		return NULL; // common case: no refs at all
 
 	QPixmap* pm = new QPixmap(); // must be deleted by caller
+	const RefViewOpts& opts = lp->getRefViewOpts();
 
 	for (RefNameIterator it(sha, git); it.valid(); it.next()) {
 		QStyleOptionViewItem o(opt);
 		QString name = it.name();
+		if (isRefHidden(name, it.type(), opts, it.isCurrentBranch()))
+			continue;
 		getTagMarkParams(name, o, it.type(), it.isCurrentBranch());
 		addTextPixmap(&pm, name, o);
+	}
+	if (pm->isNull()) {
+		delete pm;
+		return NULL;
 	}
 
 	return pm;
@@ -1187,9 +1568,12 @@ QString ListView::refNameAt(const QPoint &pos)
 
 	int spacing = 4; // inner spacing within pixmaps (cf. addTextPixmap)
 	int ofs = visualRect(index).left();
+	const RefViewOpts& opts = lp->getRefViewOpts();
 	for (RefNameIterator it(sha(index.row()), git); it.valid(); it.next()) {
 		QStyleOptionViewItem o;
 		QString name = it.name();
+		if (isRefHidden(name, it.type(), opts, it.isCurrentBranch()))
+			continue;
 		getTagMarkParams(name, o, it.type(), it.isCurrentBranch());
 
 		QFontMetrics fm(o.font);
@@ -1282,20 +1666,171 @@ ListViewProxy::ListViewProxy(QObject* p, Domain * dm, Git * g) : QSortFilterProx
 	git = g;
 	colNum = 0;
 	isHighLight = false;
+	isParallelSearch = false;
+	hasSearchResults = false;
+	filterActive = false;
+	chainsCollapsed = false;
+	hiddenByRefCount = 0;
+	worker = NULL;
+	workerThread = NULL;
+	viewOpts = RefViewOpts::loadEffective(qApp->arguments().mid(1));
+	qRegisterMetaType<ShaSet>("ShaSet");
 	setDynamicSortFilter(false);
+	connect(git, SIGNAL(treeIndexed()),
+	        this, SLOT(onTreeIndexed()));
+	if (d && d->model())
+		connect(d->model(), SIGNAL(modelAboutToBeReset()),
+		        this, SLOT(onSourceModelReset()));
 }
 
-bool ListViewProxy::isMatch(SCRef sha) const {
+void ListViewProxy::onSourceModelReset() {
+
+	// Stop any running background search and drop stale chain/lane caches
+	// before FileHistory frees its Rev pointers during a reload (e.g. --all).
+	clearWorker();
+	isParallelSearch = false;
+	hasSearchResults = false;
+	filterActive = false;
+	chains.clear();
+	sourceToChain.clear();
+	chainExpanded.clear();
+	compactLanes.clear();
+	hiddenBySubtree.clear();
+	subtreeHiddenCount.clear();
+	subtreeBaseSha.clear();
+	hiddenByRef.clear();
+	hiddenByRefCount = 0;
+}
+
+bool ListViewProxy::hasActiveRefHides() const {
+
+	return viewOpts.hideTags || viewOpts.hideRemotes ||
+	       viewOpts.hideBranches || !viewOpts.hideGlobs.isEmpty();
+}
+
+bool ListViewProxy::needsProxy() const {
+
+	return chainsCollapsed || !collapsedSubtrees.isEmpty() ||
+	       hiddenByRefCount > 0 || filterActive;
+}
+
+void ListViewProxy::onTreeIndexed() {
+
+	bool needRef = hasActiveRefHides();
+	if (chainsCollapsed || !collapsedSubtrees.isEmpty() || needRef || hiddenByRefCount > 0) {
+		rebuildHiddenRefCommits();
+		if (chainsCollapsed)
+			rebuildChainIndex();
+		if (!collapsedSubtrees.isEmpty())
+			rebuildSubtreeIndex();
+		ListView* lv = static_cast<ListView*>(parent());
+		FileHistory* fh = d->model();
+		if (needsProxy()) {
+			if (!sourceModel() && fh)
+				setSourceModel(fh);
+			lv->setModel(this);
+			invalidateFilter();
+			rebuildCompactLanes();
+		} else if (sourceModel()) {
+			lv->setModel(fh);
+			setSourceModel(NULL);
+		}
+	}
+}
+
+ListViewProxy::~ListViewProxy() {
+
+	clearWorker();
+}
+
+#if QT_VERSION >= 0x060000
+SearchWorker::SearchWorker(QVector<const Rev*> r, SCRef fl, const QRegularExpression& re, int cn)
+#else
+SearchWorker::SearchWorker(QVector<const Rev*> r, SCRef fl, const QRegExp& re, int cn)
+#endif
+	: revs(std::move(r)), filterString(fl), filter(re), colNum(cn) {
+
+	isLiteral = !filterString.contains('*') && !filterString.contains('?') &&
+	            !filterString.contains('[');
+	stopped.storeRelease(0);
+}
+
+void SearchWorker::process() {
+
+	ShaSet results;
+	const int count = revs.size();
+	for (int i = 0; i < count; ++i) {
+		if (stopped.loadAcquire())
+			return;
+
+		const Rev* r = revs[i];
+		if (isMatch(r))
+			results.insert(r->sha());
+	}
+	if (!stopped.loadAcquire())
+		emit finished(results);
+}
+
+bool SearchWorker::isMatch(const Rev* r) const {
+
+	return (r && r->contains(filterString, colNum, isLiteral ? nullptr : &filter));
+}
+
+void ListViewProxy::clearWorker() {
+
+	if (worker) {
+		worker->stop();
+		disconnect(worker, SIGNAL(finished(ShaSet)), this, SLOT(onSearchFinished(ShaSet)));
+
+		workerThread->quit();
+		workerThread->wait();
+
+		delete worker;
+		delete workerThread;
+		worker = NULL;
+		workerThread = NULL;
+	}
+}
+
+void ListViewProxy::onSearchFinished(const ShaSet& results) {
+
+	isParallelSearch = false;
+	hasSearchResults = true;
+	shaSet = results;
+	bool h = isHighLight; // preserve highlight state
+
+	// The actual model swap and scan
+	ListView* lv = static_cast<ListView*>(parent());
+	FileHistory* fh = d->model();
+	SCRef cur = lv->sha(lv->currentIndex().row());
+
+	isHighLight = false; // temporarily disable highlight for scan
+	if (sourceModel() != fh)
+		setSourceModel(fh);
+	else
+		invalidateFilter();
+	lv->setModel(this);
+	lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
+
+	isHighLight = h;
+	if (chainsCollapsed || !collapsedSubtrees.isEmpty() || hiddenByRefCount > 0)
+		rebuildCompactLanes();
+
+	clearWorker();
+
+	QString msg = QString("Found %1 matches. Toggle filter/highlight "
+	                      "button to remove the filter").arg(shaSet.count());
+	QApplication::postEvent(d, new MessageEvent(msg));
+}
+
+bool ListViewProxy::isMatch(const Rev* r) const {
+
+	if (!r)
+		return false;
 
 	if (colNum == SHA_MAP_COL)
-		// in this case shaMap contains all good sha to search for
-		return shaSet.contains(sha);
+		return shaSet.contains(r->sha());
 
-	const Rev* r = git->revLookup(sha);
-	if (!r) {
-		dbp("ASSERT in ListViewFilter::isMatch, sha <%1> not found", sha);
-		return false;
-	}
 	QString target;
 	if (colNum == LOG_COL)
 		target = r->shortLog();
@@ -1304,21 +1839,30 @@ bool ListViewProxy::isMatch(SCRef sha) const {
 	else if (colNum == LOG_MSG_COL)
 		target = r->longLog();
 	else if (colNum == COMMIT_COL)
-		target = sha;
+		target = r->sha();
 
-	// wildcard search, case insensitive
+	if (!filterString.contains('*') && !filterString.contains('?') &&
+	    !filterString.contains('['))
+		return target.contains(filterString, Qt::CaseInsensitive);
+
 	return (target.contains(filter));
+}
+
+bool ListViewProxy::isMatch(SCRef sha) const {
+
+	return isMatch(git->revLookup(sha));
 }
 
 bool ListViewProxy::isMatch(int source_row) const {
 
 	FileHistory* fh = d->model();
-	if (fh->rowCount() <= source_row) // FIXME required to avoid an ASSERT in d->isMatch()
+	const Rev* r = fh->revAt(source_row);
+	if (!r)
 		return false;
 
 	bool extFilter = (colNum == -1);
-	return ((!extFilter && isMatch(fh->sha(source_row)))
-	      ||( extFilter && d->isMatch(fh->sha(source_row))));
+	return ((!extFilter && isMatch(r))
+	      ||( extFilter && d->isMatch(r->sha())));
 }
 
 bool ListViewProxy::isHighlighted(int row) const {
@@ -1328,9 +1872,763 @@ bool ListViewProxy::isHighlighted(int row) const {
 	return (isHighLight && isMatch(row));
 }
 
+void ListViewProxy::setRefViewOpts(const RefViewOpts& opts, bool printEnv, bool save) {
+
+	viewOpts = opts;
+	if (save)
+		viewOpts.saveSettings();
+	if (printEnv)
+		viewOpts.printEnvToStderr();
+
+	rebuildHiddenRefCommits();
+
+	bool wantCollapse = viewOpts.collapseChains;
+	if (wantCollapse != chainsCollapsed) {
+		setCollapseChains(wantCollapse);
+	} else if (needsProxy()) {
+		ListView* lv = static_cast<ListView*>(parent());
+		FileHistory* fh = d->model();
+		if (!sourceModel() && fh)
+			setSourceModel(fh);
+		lv->setModel(this);
+		if (chainsCollapsed)
+			rebuildChainIndex();
+		invalidateFilter();
+		rebuildCompactLanes();
+	} else if (sourceModel()) {
+		ListView* lv = static_cast<ListView*>(parent());
+		FileHistory* fh = d->model();
+		lv->setModel(fh);
+		setSourceModel(NULL);
+	}
+}
+
+void ListViewProxy::rebuildCompactLanes() {
+
+	compactLanes.clear();
+	if (!chainsCollapsed && collapsedSubtrees.isEmpty() && hiddenByRefCount == 0)
+		return;
+	if (!sourceModel())
+		return;
+
+	FileHistory* fh = d->model();
+	if (!fh)
+		return;
+
+	const int rows = rowCount();
+	// Avoid O(N) memory/CPU stall on full-history loads (e.g. Linux --all);
+	// Rev::lanes is computed lazily for visible rows instead.
+	const int maxCompactRows = 50000;
+	if (rows <= 0 || rows > maxCompactRows)
+		return;
+
+	QVector<CompactLaneNode> nodes;
+	nodes.reserve(rows);
+
+	for (int pr = 0; pr < rows; ++pr) {
+		QModelIndex srcIdx = mapToSource(index(pr, 0));
+		if (!srcIdx.isValid())
+			continue;
+		int sr = srcIdx.row();
+		const Rev* r = fh->revAt(sr);
+		if (!r)
+			continue;
+
+		CompactLaneNode node;
+		node.sha = r->sha();
+		const ChainSpan* span = chainForSourceRow(sr);
+		if (subtreeHiddenCount.contains(node.sha)) {
+			// Subtree root's ancestors are hidden; close its lane here
+			node.parents.clear();
+			node.isBoundary = false;
+			node.isApplied = false;
+		} else if (span && sr == span->startRow) {
+			if (span->isMergeBubble) {
+				if (span->mergeKind == ChainSpan::OctopusMerge && r->parentsCount() >= 3) {
+					// Drop only the folded last side parent; keep other branch edges
+					QStringList kept;
+					for (uint pi = 0; pi < r->parentsCount() - 1; ++pi)
+						kept.append(QString(r->parent(pi)));
+					node.parents = kept;
+				} else {
+					// Folded 2-parent merge bubble: keep only trunk edge (parent 0)
+					node.parents = (r->parentsCount() >= 1)
+					               ? QStringList(QString(r->parent(0)))
+					               : QStringList();
+				}
+				node.isBoundary = r->isBoundary();
+				node.isApplied = r->isApplied;
+			} else {
+				const Rev* rEnd = fh->revAt(span->endRow);
+				QStringList endParents = rEnd ? rEnd->parents() : r->parents();
+				// Only keep a lane edge if the base commit is immediately below;
+				// otherwise close the column and rely on the "--> <base>" link.
+				QString nextSha;
+				if (pr + 1 < rows) {
+					QModelIndex nextIdx = mapToSource(index(pr + 1, 0));
+					if (nextIdx.isValid()) {
+						const Rev* nextRev = fh->revAt(nextIdx.row());
+						if (nextRev)
+							nextSha = nextRev->sha();
+					}
+				}
+				if (endParents.size() == 1 && endParents.first() == nextSha)
+					node.parents = endParents;
+				else
+					node.parents.clear();
+				node.isBoundary = false;
+				node.isApplied = false;
+			}
+		} else {
+			node.parents = r->parents();
+			node.isBoundary = r->isBoundary();
+			node.isApplied = r->isApplied;
+		}
+		nodes.append(node);
+	}
+	compactLanes = computeCompactLanes(nodes);
+}
+
+const QVector<int>* ListViewProxy::compactLanesAt(int proxyRow) const {
+
+	if ((!chainsCollapsed && collapsedSubtrees.isEmpty() && hiddenByRefCount == 0) ||
+	    proxyRow < 0 || proxyRow >= compactLanes.size())
+		return nullptr;
+	return &compactLanes[proxyRow];
+}
+
+void ListViewProxy::rebuildHiddenRefCommits() {
+
+	hiddenByRef.clear();
+	hiddenByRefCount = 0;
+	if (!hasActiveRefHides())
+		return;
+
+	FileHistory* fh = d->model();
+	if (!fh)
+		return;
+
+	const int rows = fh->rowCount();
+	if (rows <= 0)
+		return;
+
+	const uint types[] = { Git::BRANCH, Git::RMT_BRANCH, Git::TAG, Git::REF };
+	QString curBrn = git->getCurrentBranchName();
+	QSet<QString> hiddenSet;
+	QStringList hiddenQueue;
+	QSet<QString> visibleSet;
+	QStringList visibleQueue;
+
+	for (int r = 0; r < rows; ++r) {
+		const Rev* rev = fh->revAt(r);
+		if (!rev || rev->isBoundary())
+			continue;
+		QString s(rev->sha());
+		if (s == ZERO_SHA)
+			continue;
+		uint rt = git->checkRef(rev->sha(), Git::ANY_REF);
+		if (rt) {
+			bool hasVis = (curBrn.isEmpty() && rev->children.isEmpty()) ||
+			              (git->checkRef(rev->sha(), Git::CUR_BRANCH) != 0);
+			bool hasAny = false;
+			if (!hasVis) {
+				for (uint t : types) {
+					if (!(rt & t))
+						continue;
+					QStringList names = git->getRefNames(rev->sha(), t);
+					for (const QString& name : names) {
+						hasAny = true;
+						bool isCur = (t == Git::BRANCH && name == curBrn);
+						if (!isRefHidden(name, t, viewOpts, isCur)) {
+							hasVis = true;
+							break;
+						}
+					}
+					if (hasVis)
+						break;
+				}
+			}
+			if (hasVis) {
+				if (!visibleSet.contains(s)) {
+					visibleSet.insert(s);
+					visibleQueue.append(s);
+				}
+			} else if (hasAny) {
+				if (!hiddenSet.contains(s)) {
+					hiddenSet.insert(s);
+					hiddenQueue.append(s);
+				}
+			}
+		} else if (rev->children.isEmpty()) {
+			// Detached HEAD or unlabelled tip: keep it and its ancestors visible.
+			if (!visibleSet.contains(s)) {
+				visibleSet.insert(s);
+				visibleQueue.append(s);
+			}
+		}
+	}
+
+	if (hiddenQueue.isEmpty())
+		return;
+
+	// 1. Collect all commits reachable from hidden ref tips.
+	for (int qi = 0; qi < hiddenQueue.size(); ++qi) {
+		const Rev* cur = git->revLookup(hiddenQueue[qi], fh);
+		if (!cur || cur->isBoundary())
+			continue;
+		for (uint i = 0; i < cur->parentsCount(); ++i) {
+			QString pSha(cur->parent(i));
+			if (!hiddenSet.contains(pSha)) {
+				hiddenSet.insert(pSha);
+				hiddenQueue.append(pSha);
+			}
+		}
+	}
+
+	// 2. Protect commits also reachable from any visible ref tip or unlabelled tip.
+	for (int qi = 0; qi < visibleQueue.size(); ++qi) {
+		const Rev* cur = git->revLookup(visibleQueue[qi], fh);
+		if (!cur || cur->isBoundary())
+			continue;
+		for (uint i = 0; i < cur->parentsCount(); ++i) {
+			QString pSha(cur->parent(i));
+			if (!visibleSet.contains(pSha)) {
+				visibleSet.insert(pSha);
+				visibleQueue.append(pSha);
+			}
+		}
+	}
+
+	// 3. Mark commits reachable solely from hidden refs (never hide boundaries).
+	hiddenByRef.fill(false, rows);
+	for (const QString& s : hiddenSet) {
+		if (visibleSet.contains(s))
+			continue;
+		const Rev* rev = git->revLookup(s, fh);
+		if (!rev || rev->isBoundary())
+			continue;
+		if (rev->orderIdx >= 0 && rev->orderIdx < rows && !hiddenByRef[rev->orderIdx]) {
+			hiddenByRef[rev->orderIdx] = true;
+			++hiddenByRefCount;
+		}
+	}
+	if (hiddenByRefCount == 0)
+		hiddenByRef.clear();
+}
+
+void ListViewProxy::rebuildSubtreeIndex() {
+
+	hiddenBySubtree.clear();
+	subtreeHiddenCount.clear();
+	subtreeBaseSha.clear();
+	if (collapsedSubtrees.isEmpty())
+		return;
+
+	FileHistory* fh = d->model();
+	if (!fh)
+		return;
+
+	const int rows = fh->rowCount();
+	hiddenBySubtree.fill(false, rows);
+
+	for (const QString& rootSha : collapsedSubtrees) {
+		const Rev* root = git->revLookup(rootSha, fh);
+		if (!root)
+			continue;
+
+		// 1. BFS all strict ancestors of rootSha (stop at boundary commits)
+		QSet<QString> subtreeSet;
+		QStringList queue;
+		QString baseSha;
+		for (uint i = 0; i < root->parentsCount(); ++i) {
+			QString pSha(root->parent(i));
+			if (!subtreeSet.contains(pSha)) {
+				subtreeSet.insert(pSha);
+				queue.append(pSha);
+			}
+		}
+		for (int qi = 0; qi < queue.size(); ++qi) {
+			const Rev* cur = git->revLookup(queue[qi], fh);
+			if (!cur)
+				continue;
+			if (cur->isBoundary()) {
+				if (baseSha.isEmpty())
+					baseSha = QString(cur->sha());
+				continue;
+			}
+			for (uint i = 0; i < cur->parentsCount(); ++i) {
+				QString pSha(cur->parent(i));
+				if (!subtreeSet.contains(pSha)) {
+					subtreeSet.insert(pSha);
+					queue.append(pSha);
+				}
+			}
+		}
+
+		// 2. Protect ancestors also reachable from any other branch tip outside subtreeSet
+		QSet<QString> protectedSet;
+		QStringList pQueue;
+		for (int r = 0; r < rows; ++r) {
+			const Rev* rev = fh->revAt(r);
+			if (!rev || rev->isBoundary())
+				continue;
+			QString s(rev->sha());
+			if (s == ZERO_SHA || s == rootSha || subtreeSet.contains(s))
+				continue;
+			if (rev->children.isEmpty() || git->checkRef(rev->sha(), Git::BRANCH | Git::CUR_BRANCH)) {
+				if (!protectedSet.contains(s)) {
+					protectedSet.insert(s);
+					pQueue.append(s);
+				}
+			}
+		}
+		for (int qi = 0; qi < pQueue.size(); ++qi) {
+			const Rev* cur = git->revLookup(pQueue[qi], fh);
+			if (!cur || cur->isBoundary() || QString(cur->sha()) == rootSha)
+				continue;
+			for (uint i = 0; i < cur->parentsCount(); ++i) {
+				QString pSha(cur->parent(i));
+				if (pSha == rootSha)
+					continue; // do not walk through rootSha into its own subtree
+				if (!protectedSet.contains(pSha)) {
+					protectedSet.insert(pSha);
+					pQueue.append(pSha);
+				}
+			}
+		}
+
+		// 3. Hide non-protected strict ancestors (never hide boundary commits)
+		int hiddenCount = 0;
+		for (const QString& s : subtreeSet) {
+			if (protectedSet.contains(s))
+				continue;
+			const Rev* rev = git->revLookup(s, fh);
+			if (!rev || rev->isBoundary())
+				continue;
+			if (rev->orderIdx >= 0 && rev->orderIdx < rows && !hiddenBySubtree[rev->orderIdx]) {
+				hiddenBySubtree[rev->orderIdx] = true;
+				++hiddenCount;
+			}
+		}
+		subtreeHiddenCount.insert(rootSha, hiddenCount);
+		if (!baseSha.isEmpty())
+			subtreeBaseSha.insert(rootSha, baseSha);
+	}
+}
+
+int ListViewProxy::subtreeHiddenCountAt(int proxyRow, QString* baseShaOut) const {
+
+	if (collapsedSubtrees.isEmpty() || !sourceModel() || proxyRow < 0)
+		return 0;
+
+	QModelIndex srcIdx = mapToSource(index(proxyRow, 0));
+	if (!srcIdx.isValid())
+		return 0;
+
+	QString sha = d->model()->sha(srcIdx.row());
+	if (!subtreeHiddenCount.contains(sha))
+		return 0;
+
+	if (baseShaOut)
+		*baseShaOut = subtreeBaseSha.value(sha);
+	return subtreeHiddenCount.value(sha);
+}
+
+int ListViewProxy::toggleSubtreeAt(int proxyRow) {
+
+	ListView* lv = static_cast<ListView*>(parent());
+	FileHistory* fh = d->model();
+	if (!fh || proxyRow < 0)
+		return -1;
+
+	QString sha = lv->sha(proxyRow);
+	if (sha.isEmpty() || sha == ZERO_SHA)
+		return -1;
+
+	if (collapsedSubtrees.contains(sha))
+		collapsedSubtrees.remove(sha);
+	else
+		collapsedSubtrees.insert(sha);
+
+	if (needsProxy()) {
+		if (!sourceModel())
+			setSourceModel(fh);
+		lv->setModel(this);
+		rebuildSubtreeIndex();
+		if (chainsCollapsed)
+			rebuildChainIndex();
+		invalidateFilter();
+		rebuildCompactLanes();
+		return lv->row(sha);
+	}
+
+	hiddenBySubtree.clear();
+	subtreeHiddenCount.clear();
+	subtreeBaseSha.clear();
+	compactLanes.clear();
+	lv->setModel(fh);
+	setSourceModel(NULL);
+	return lv->row(sha);
+}
+
+void ListViewProxy::rebuildChainIndex() {
+
+	chains.clear();
+	sourceToChain.clear();
+	chainExpanded.clear();
+
+	FileHistory* fh = d->model();
+	if (!fh)
+		return;
+
+	const int rows = fh->rowCount();
+	chains = computeChains(fh, git, 2, viewOpts);
+
+	// Fold merge bubbles directly onto their merge row M:
+	// - SimpleMerge:  2-parent, rTop == parent(1), rBot->parent(0) == parent(0)
+	// - CrossMerge:   2-parent, rTop == parent(1), rBot->parent(0) != parent(0)
+	// - OctopusMerge: 3+ parents, rTop == last parent (parent(k-1))
+	for (int ci = 0; ci < chains.size(); ++ci) {
+		ChainSpan& span = chains[ci];
+		int mr = span.startRow - 1;
+		if (mr < 0)
+			continue;
+		const Rev* m = fh->revAt(mr);
+		const Rev* rTop = fh->revAt(span.startRow);
+		const Rev* rBot = fh->revAt(span.endRow);
+		if (!m || !rTop || !rBot || rBot->parentsCount() != 1)
+			continue;
+
+		const uint pc = m->parentsCount();
+		if (pc == 2 && rTop->sha() == m->parent(1)) {
+			span.startRow = mr;
+			span.isMergeBubble = true;
+			span.parentCount = 2;
+			span.mergeKind = (rBot->parent(0) == m->parent(0))
+			                 ? ChainSpan::SimpleMerge
+			                 : ChainSpan::CrossMerge;
+		} else if (pc >= 3 && rTop->sha() == m->parent(pc - 1)) {
+			span.startRow = mr;
+			span.isMergeBubble = true;
+			span.parentCount = static_cast<int>(pc);
+			span.mergeKind = ChainSpan::OctopusMerge;
+		}
+	}
+
+	// Also fold 1-commit 2-parent merge bubbles (2 lines -> 1 line),
+	// since minLen = 2 in computeChains() only catches 2+ commit side chains.
+	sourceToChain.fill(-1, rows);
+	for (int ci = 0; ci < chains.size(); ++ci) {
+		const ChainSpan& span = chains[ci];
+		for (int r = span.startRow; r <= span.endRow && r < rows; ++r)
+			sourceToChain[r] = ci;
+	}
+	for (int mr = 0; mr + 1 < rows; ++mr) {
+		if (sourceToChain[mr] >= 0 || sourceToChain[mr + 1] >= 0)
+			continue;
+		const Rev* m = fh->revAt(mr);
+		const Rev* c = fh->revAt(mr + 1);
+		if (!m || !c || m->parentsCount() != 2 || c->parentsCount() != 1)
+			continue;
+		if (c->children.size() != 1 || c->sha() != m->parent(1))
+			continue;
+		if (hasVisibleRef(c->sha(), git, viewOpts))
+			continue;
+		ChainSpan sp;
+		sp.startRow = mr;
+		sp.endRow = mr + 1;
+		sp.isMergeBubble = true;
+		sp.parentCount = 2;
+		sp.mergeKind = (c->parent(0) == m->parent(0))
+		               ? ChainSpan::SimpleMerge
+		               : ChainSpan::CrossMerge;
+		int ci = chains.size();
+		chains.append(sp);
+		sourceToChain[mr] = ci;
+		sourceToChain[mr + 1] = ci;
+	}
+
+	chainExpanded.fill(false, chains.size());
+
+	for (int ci = 0; ci < chains.size(); ++ci) {
+		const ChainSpan& span = chains[ci];
+		if (expandedChains.contains(fh->sha(span.startRow)))
+			chainExpanded[ci] = true;
+	}
+}
+
+const ChainSpan* ListViewProxy::chainForSourceRow(int sourceRow) const {
+
+	if (!chainsCollapsed || sourceRow < 0 || sourceRow >= sourceToChain.size())
+		return nullptr;
+
+	int ci = sourceToChain[sourceRow];
+	if (ci < 0 || ci >= chains.size() || chainExpanded[ci])
+		return nullptr;
+
+	return &chains[ci];
+}
+
+bool ListViewProxy::isHiddenByChain(int sourceRow) const {
+
+	const ChainSpan* span = chainForSourceRow(sourceRow);
+	return (span && sourceRow != span->startRow);
+}
+
+bool ListViewProxy::isChainRow(int proxyRow) const {
+
+	return (chainAt(proxyRow) != nullptr);
+}
+
+const ChainSpan* ListViewProxy::chainAt(int proxyRow) const {
+
+	if (!chainsCollapsed || !sourceModel() || proxyRow < 0)
+		return nullptr;
+
+	QModelIndex srcIdx = mapToSource(index(proxyRow, 0));
+	if (!srcIdx.isValid())
+		return nullptr;
+
+	const ChainSpan* span = chainForSourceRow(srcIdx.row());
+	return (span && srcIdx.row() == span->startRow) ? span : nullptr;
+}
+
+const ChainSpan* ListViewProxy::expandedChainAt(int proxyRow) const {
+
+	if (!chainsCollapsed || !sourceModel() || proxyRow < 0)
+		return nullptr;
+
+	QModelIndex srcIdx = mapToSource(index(proxyRow, 0));
+	if (!srcIdx.isValid())
+		return nullptr;
+
+	int srcRow = srcIdx.row();
+	if (srcRow < 0 || srcRow >= sourceToChain.size())
+		return nullptr;
+
+	int ci = sourceToChain[srcRow];
+	if (ci < 0 || ci >= chains.size() || !chainExpanded[ci])
+		return nullptr;
+
+	const ChainSpan& span = chains[ci];
+	return (srcRow == span.startRow) ? &span : nullptr;
+}
+
+int ListViewProxy::toggleChainAt(int proxyRow) {
+
+	if (!chainsCollapsed || !sourceModel() || proxyRow < 0)
+		return -1;
+
+	QModelIndex srcIdx = mapToSource(index(proxyRow, 0));
+	if (!srcIdx.isValid())
+		return -1;
+
+	int srcRow = srcIdx.row();
+	if (srcRow < 0 || srcRow >= sourceToChain.size())
+		return -1;
+
+	int ci = sourceToChain[srcRow];
+	if (ci < 0 || ci >= chains.size())
+		return -1;
+
+	const ChainSpan& span = chains[ci];
+	QString key = d->model()->sha(span.startRow);
+	if (chainExpanded[ci]) {
+		chainExpanded[ci] = false;
+		expandedChains.remove(key);
+	} else {
+		chainExpanded[ci] = true;
+		expandedChains.insert(key);
+	}
+
+	invalidateFilter();
+	rebuildCompactLanes();
+	return mapFromSource(sourceModel()->index(span.startRow, 0)).row();
+}
+
+void ListViewProxy::setCollapseChains(bool on) {
+
+	if (chainsCollapsed == on)
+		return;
+
+	chainsCollapsed = on;
+	ListView* lv = static_cast<ListView*>(parent());
+	FileHistory* fh = d->model();
+	SCRef cur = lv->sha(lv->currentIndex().row());
+
+	if (on) {
+		rebuildChainIndex();
+		if (!sourceModel())
+			setSourceModel(fh);
+		lv->setModel(this);
+		invalidateFilter();
+		rebuildCompactLanes();
+	} else {
+		chains.clear();
+		sourceToChain.clear();
+		chainExpanded.clear();
+		if (!needsProxy()) {
+			compactLanes.clear();
+			lv->setModel(fh);
+			setSourceModel(NULL);
+		} else {
+			invalidateFilter();
+			rebuildCompactLanes();
+		}
+	}
+	lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
+}
+
+bool ListViewProxy::chainBaseInfo(const ChainSpan& span, QString* labelOut,
+                                  QString* shaOut, QString* subjectOut) const {
+
+	FileHistory* fh = d->model();
+	if (!fh)
+		return false;
+
+	const Rev* rB = fh->revAt(span.endRow);
+	if (!rB || rB->parentsCount() < 1)
+		return false;
+
+	ShaString pSha = rB->parent(0);
+	QString pShaStr(pSha);
+	if (shaOut)
+		*shaOut = pShaStr;
+
+	const Rev* rP = git->revLookup(pSha, fh);
+	if (subjectOut)
+		*subjectOut = rP ? rP->shortLog() : QString();
+
+	if (labelOut) {
+		QString best;
+		const uint types[] = { Git::BRANCH, Git::TAG, Git::RMT_BRANCH, Git::REF };
+		QString curBrn = git->getCurrentBranchName();
+		for (uint t : types) {
+			if (!(git->checkRef(pSha, t) & t))
+				continue;
+			QStringList names = git->getRefNames(pSha, t);
+			for (const QString& n : names) {
+				bool isCur = (t == Git::BRANCH && n == curBrn);
+				if (isRefHidden(n, t, viewOpts, isCur))
+					continue;
+				if (isCur) {
+					best = n;
+					break;
+				}
+				if (best.isEmpty())
+					best = n;
+			}
+			if (!best.isEmpty())
+				break;
+		}
+		if (best.isEmpty())
+			best = rP ? rP->shortHash(7) : pShaStr.left(7);
+		*labelOut = best;
+	}
+	return true;
+}
+
+QVariant ListViewProxy::data(const QModelIndex& idx, int role) const {
+
+	if (role == Qt::DisplayRole && idx.column() == LOG_COL) {
+		const ChainSpan* span = chainAt(idx.row());
+		if (span && !span->isMergeBubble)
+			return chainSummaryText(d->model(), *span);
+	}
+	if (role == Qt::ToolTipRole) {
+		const ChainSpan* span = chainAt(idx.row());
+		if (span) {
+			const int maxLines = 20;
+			FileHistory* fh = d->model();
+			QStringList lines;
+			int firstOff = span->isMergeBubble ? 1 : 0;
+			int total = span->count() - firstOff;
+			int hits = chainMatchCount(*span);
+			if (span->isMergeBubble) {
+				const Rev* m = fh->revAt(span->startRow);
+				QString kind = (span->mergeKind == ChainSpan::CrossMerge)
+				               ? "Cross-branch merge"
+				               : (span->mergeKind == ChainSpan::OctopusMerge
+				                  ? QString("Octopus merge (%1 parents)").arg(span->parentCount)
+				                  : "Merged");
+				if (m)
+					lines.append(QString("%1: %2 commit(s) into %3").arg(kind).arg(total).arg(m->shortLog()));
+			} else if (hits > 0) {
+				lines.append(QString("%1 matching commit(s) in this chain:").arg(hits));
+			}
+			int shown = qMin(total, maxLines);
+			for (int i = 0; i < shown; ++i) {
+				const Rev* r = fh->revAt(span->startRow + firstOff + i);
+				if (!r)
+					continue;
+				QString mark = (hits > 0 && shaSet.contains(r->sha())) ? "* " : "  ";
+				lines.append(QString("%1%2  %3  %4")
+				             .arg(mark)
+				             .arg(r->shortHash(7))
+				             .arg(r->author())
+				             .arg(r->shortLog()));
+			}
+			if (total > maxLines)
+				lines.append(QString("... and %1 more commits").arg(total - maxLines));
+			QString baseLabel, baseSha, baseSubj;
+			if (chainBaseInfo(*span, &baseLabel, &baseSha, &baseSubj)) {
+				lines.append(QString("Base: %1 (%2) %3 %4")
+				             .arg(baseLabel, baseSha.left(7), QString::fromUtf8("—"), baseSubj));
+			}
+			return lines.join('\n');
+		}
+	}
+	return QSortFilterProxyModel::data(idx, role);
+}
+
+int ListViewProxy::chainMatchCount(const ChainSpan& span) const {
+
+	if (!filterActive || isHighLight || (colNum != SHA_MAP_COL && !hasSearchResults))
+		return 0;
+
+	FileHistory* fh = d->model();
+	if (!fh)
+		return 0;
+
+	int hits = 0;
+	for (int r = span.startRow; r <= span.endRow; ++r) {
+		const Rev* rev = fh->revAt(r);
+		if (rev && shaSet.contains(rev->sha()))
+			++hits;
+	}
+	return hits;
+}
+
 bool ListViewProxy::filterAcceptsRow(int source_row, const QModelIndex&) const {
 
-	return (isHighLight || isMatch(source_row));
+	if (isParallelSearch)
+		return false;
+
+	if (source_row >= 0 && source_row < hiddenByRef.size() && hiddenByRef[source_row])
+		return false;
+
+	if (source_row >= 0 && source_row < hiddenBySubtree.size() && hiddenBySubtree[source_row])
+		return false;
+
+	if (isHiddenByChain(source_row))
+		return false;
+
+	if (filterActive) {
+		if (colNum == SHA_MAP_COL || hasSearchResults) {
+			if (!isHighLight) {
+				if (shaSet.contains(d->model()->sha(source_row)))
+					return true;
+				const ChainSpan* span = chainForSourceRow(source_row);
+				if (span && source_row == span->startRow && chainMatchCount(*span) > 0)
+					return true;
+				return false;
+			}
+		} else if (!isHighLight && !isMatch(source_row)) {
+			return false;
+		}
+	}
+
+	return true;
 }
 
 int ListViewProxy::setFilter(bool isOn, bool h, SCRef fl, int cn, ShaSet* s) {
@@ -1340,26 +2638,68 @@ int ListViewProxy::setFilter(bool isOn, bool h, SCRef fl, int cn, ShaSet* s) {
 #else
 	filter = QRegExp(fl, Qt::CaseInsensitive, QRegExp::Wildcard);
 #endif
+	filterString = fl;
 	colNum = cn;
-	if (s)
+	if (s && cn == SHA_MAP_COL)
 		shaSet = *s;
+	else
+		shaSet.clear();
 
-	// isHighlighted() is called also when filter is off,
-	// so reset 'isHighLight' flag in that case
 	isHighLight = h && isOn;
+	isParallelSearch = false;
+	hasSearchResults = false;
+	filterActive = isOn;
+
+	clearWorker();
 
 	ListView* lv = static_cast<ListView*>(parent());
 	FileHistory* fh = d->model();
 	SCRef cur = lv->sha(lv->currentIndex().row());
 
-	if (!isOn && sourceModel()){
-		lv->setModel(fh);
-		setSourceModel(NULL);
-
-	} else if (isOn && !isHighLight) {
-		setSourceModel(fh); // trigger a rows scanning
-		lv->setModel(this);
+	if (!isOn) {
+		if (!needsProxy()) {
+			lv->setModel(fh);
+			setSourceModel(NULL);
+		} else {
+			invalidateFilter();
+			rebuildCompactLanes();
+		}
+		lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
+		return 0;
 	}
-	lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
-	return (sourceModel() ? rowCount() : 0);
+
+	if (isHighLight || cn == SHA_MAP_COL || cn == -1) {
+		// Highlights don't hide rows, SHA_MAP_COL already has shaSet,
+		// and colNum == -1 (FileView) uses non-thread-safe Domain::isMatch()
+		if (sourceModel() != fh)
+			setSourceModel(fh);
+		else
+			invalidateFilter();
+		lv->setModel(this);
+		if (chainsCollapsed || !collapsedSubtrees.isEmpty() || hiddenByRefCount > 0)
+			rebuildCompactLanes();
+		lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
+		return rowCount();
+	}
+
+	// Snapshot Rev pointers on the UI thread so SearchWorker never touches
+	// FileHistory's QHash/QVector while DataLoader appends commits.
+	QVector<const Rev*> snapshot;
+	const int rowCnt = fh->rowCount();
+	snapshot.reserve(rowCnt);
+	for (int i = 0; i < rowCnt; ++i)
+		snapshot.append(fh->revAt(i));
+
+	// Start background search for text columns
+	isParallelSearch = true;
+	workerThread = new QThread();
+	worker = new SearchWorker(std::move(snapshot), fl, filter, cn);
+	worker->moveToThread(workerThread);
+
+	QObject::connect(workerThread, SIGNAL(started()), worker, SLOT(process()));
+	QObject::connect(worker, SIGNAL(finished(ShaSet)), this, SLOT(onSearchFinished(ShaSet)));
+
+	workerThread->start();
+
+	return -1; // Async update pending; onSearchFinished() posts final count
 }

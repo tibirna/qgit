@@ -6,6 +6,7 @@
 	Copyright: See COPYING file that comes with this distribution
 
 */
+#include <cstdio>
 #include <QApplication>
 #include <QDateTime>
 #include <QDir>
@@ -26,6 +27,7 @@
 #include "annotate.h"
 #include "cache.h"
 #include "dataloader.h"
+#include "chaincollapse.h"
 #include "git.h"
 #include "lanes.h"
 #include "myprocess.h"
@@ -1750,7 +1752,77 @@ const QStringList Git::getArgs(bool* quit, bool repoChanged) {
         // Remove first argument which is the path of the current executable
         arglist.removeFirst();
 
-        if (startup) {
+        static bool cliBoundsApplied = false;
+        RefViewOpts viewOpts = RefViewOpts::loadEffective(QStringList());
+        QStringList cliFiltered;
+        viewOpts.parseArgs(arglist, &cliFiltered);
+        bool hasCliSince = false;
+        for (int i = 0; i < cliFiltered.size(); ++i) {
+                const QString& a = cliFiltered[i];
+                if (a.startsWith("--since=") || a.startsWith("--after=") ||
+                    a == "--since" || a == "--after")
+                        hasCliSince = true;
+        }
+        bool hasCliBounds = (!viewOpts.firstCommit.isEmpty() || hasCliSince);
+
+        if (startup || (repoChanged && hasCliBounds && !cliBoundsApplied)) {
+                arglist = cliFiltered;
+                if (!viewOpts.firstCommit.isEmpty() && viewOpts.firstCommit != "0") {
+                        bool isNum = false;
+                        int nCommits = viewOpts.firstCommit.toInt(&isNum);
+                        if (isNum && nCommits > 0) {
+                                arglist.append(QString("-n%1").arg(nCommits));
+                        } else {
+                                int dashDashIdx = arglist.indexOf("--");
+                                int refEnd = (dashDashIdx >= 0) ? dashDashIdx : arglist.size();
+                                bool hasPosRef = false;
+                                for (int i = 0; i < refEnd; ++i) {
+                                        const QString& a = arglist[i];
+                                        if (a == "-n" || a == "--grep" || a == "--author" ||
+                                            a == "--since" || a == "--after" || a == "--until" ||
+                                            a == "--before" || a == "--committer") {
+                                                ++i;
+                                                continue;
+                                        }
+                                        if (a == "--all" || a.startsWith("--branches") ||
+                                            a.startsWith("--remotes") || a.startsWith("--tags") ||
+                                            a.startsWith("--glob") || (!a.startsWith('-') && !a.startsWith('^'))) {
+                                                hasPosRef = true;
+                                                break;
+                                        }
+                                }
+                                if (!hasPosRef) {
+                                        arglist.prepend("HEAD");
+                                        if (dashDashIdx >= 0)
+                                                ++dashDashIdx;
+                                }
+
+                                QString target = viewOpts.firstCommit;
+                                bool isRelHead = target.startsWith('~');
+                                if (isRelHead)
+                                        target.prepend("HEAD");
+
+                                QString fc = target;
+                                if (viewOpts.firstOlder && !fc.contains('^') &&
+                                    (isRelHead || !fc.contains('~')))
+                                        fc.append("~1");
+                                int insertPos = (dashDashIdx >= 0) ? dashDashIdx : arglist.size();
+                                arglist.insert(insertPos++, "^" + fc);
+
+                                // Also cap unrelated old side branches by commit date
+                                QProcess proc;
+                                proc.setWorkingDirectory(workDir);
+                                QString gitBin = QGit::GIT_DIR.isEmpty() ? QString("git") : (QGit::GIT_DIR + "/git");
+                                proc.start(gitBin, QStringList() << "log" << "-1" << "--format=%ct" << target);
+                                if (proc.waitForFinished(3000) && proc.exitCode() == 0) {
+                                        bool ok = false;
+                                        qint64 ts = QString::fromLatin1(proc.readAllStandardOutput()).trimmed().toLongLong(&ok);
+                                        if (ok && ts > 0)
+                                                arglist.insert(insertPos++, QString("--since=%1").arg(ts - 1));
+                                }
+                        }
+                }
+
                 bool ignoreNext = false;
                 foreach (QString arg, arglist) {
                         // ignore --view-file=* and --view-file * QGit arguments
@@ -1771,8 +1843,12 @@ const QStringList Git::getArgs(bool* quit, bool repoChanged) {
 
                         args.append(arg + ' ');
                 }
+                if (hasCliBounds && (repoChanged || !startup))
+                        cliBoundsApplied = true;
+                else if (startup && !repoChanged)
+                        cliBoundsApplied = true;
         }
-        if (!startup || args.isEmpty()) { // need to retrieve args
+        if ((!startup && !cliBoundsApplied) || args.isEmpty()) { // need to retrieve args
                 if (testFlag(RANGE_SELECT_F)) { // open range dialog
                         RangeSelectImpl rs((QWidget*)parent(), &args, repoChanged, this);
                         *quit = (rs.exec() == QDialog::Rejected); // modal execution
@@ -1783,6 +1859,8 @@ const QStringList Git::getArgs(bool* quit, bool repoChanged) {
                 }
         }
         startup = false;
+        fprintf(stderr, "qgit: git log args: %s\n", args.toLocal8Bit().constData());
+        fflush(stderr);
         return MyProcess::splitArgList(args);
 }
 
@@ -2634,6 +2712,7 @@ void Git::loadFileCache() {
 void Git::loadFileNames() {
 
         indexTree(); // we are sure data loading is finished at this point
+        emit treeIndexed();
 
         int revCnt = 0;
         QString diffTreeBuf;

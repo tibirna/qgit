@@ -80,6 +80,7 @@ set(CPP_SOURCES
     src/fileview.cpp
     src/git.cpp
     src/lanes.cpp
+    src/chaincollapse.cpp
     src/listview.cpp
     src/inputdialog.cpp
     src/mainimpl.cpp
@@ -113,6 +114,7 @@ set(CPP_HEADERS
     src/fileview.h
     src/git.h
     src/lanes.h
+    src/chaincollapse.h
     src/listview.h
     src/inputdialog.h
     src/mainimpl.h

@@ -180,6 +180,7 @@ const QString QGit::MAIN_GEOM_KEY   = "Top_window/geometry";
 const QString QGit::REV_GEOM_KEY    = "Rev_List_view/geometry";
 const QString QGit::REV_COLS_KEY    = "Rev_List_view/columns";
 const QString QGit::FILE_COLS_KEY   = "File_List_view/columns";
+const QString QGit::HIDE_REFS_KEY   = "hide_ref_patterns";
 const QString QGit::CMT_TEMPL_KEY   = "Commit/template_file_path";
 const QString QGit::CMT_ARGS_KEY    = "Commit/args";
 const QString QGit::RANGE_FROM_KEY  = "RangeSelect/from";

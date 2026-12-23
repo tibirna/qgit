@@ -40,7 +40,19 @@ int main(int argc, char* argv[]) {
 	QCoreApplication::setApplicationVersion(PACKAGE_VERSION);
 	parser.addHelpOption();
 	parser.addVersionOption();
-	parser.setApplicationDescription("QGit, a Git GUI viewer");
+	parser.setApplicationDescription(
+		"QGit, a Git GUI viewer\n\n"
+		"View options (also read from QGIT_OPTS env var):\n"
+		"  --hide-remotes / --show-remotes   Hide/show all remote branches\n"
+		"  --hide-tags    / --show-tags      Hide/show all tags\n"
+		"  --hide-branches / --show-branches Hide/show non-current local branches\n"
+		"  --hide=<glob>                     Hide refs matching glob\n"
+		"  --allow=<glob>                    Unhide refs matching glob (overrides hide)\n"
+		"  --1st=<commit>                    Truncate history before <commit> (0=full, N=-nN, ~N=HEAD~N)\n"
+		"  -o                                With --1st, step back one commit (~1) to include <commit>\n"
+		"  --snapshot=<file.png>             Save window snapshot after load (also SIGUSR1)\n"
+		"  --collapse-chains / --no-collapse-chains\n"
+		"                                    Collapse linear commit runs into +N");
 	parser.addPositionalArgument("git-log-args",
 		"Arguments forwarded to \"git log\"; for example:\n"
 		"   qgit --no-merges\n"

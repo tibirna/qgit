@@ -32,6 +32,26 @@
 #include "git.h"
 #include "help.h"
 #include "listview.h"
+#include "FileHistory.h"
+#include "chaincollapse.h"
+#ifndef Q_OS_WIN32
+#include <QSocketNotifier>
+#include <cerrno>
+#include <csignal>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+static int s_sigusr1Fd[2] = { -1, -1 };
+static struct sigaction s_prevSigusr1;
+static bool s_sigusr1Installed = false;
+static void handleSigUsr1(int) {
+	int savedErrno = errno;
+	char b = 1;
+	(void)::write(s_sigusr1Fd[0], &b, 1);
+	errno = savedErrno;
+}
+#endif
 #include "mainimpl.h"
 #include "inputdialog.h"
 #include "patchview.h"
@@ -209,6 +229,59 @@ connect(tabWdg, SIGNAL(tabCloseRequested(int)), SLOT(tabBar_tabCloseRequested(in
 
 	// MainImpl c'tor is called before to enter event loop,
 	// but some stuff requires event loop to init properly
+	RefViewOpts startOpts = RefViewOpts::loadEffective(arglist);
+#ifndef Q_OS_WIN32
+	if (s_sigusr1Fd[0] < 0 && ::socketpair(AF_UNIX, SOCK_STREAM, 0, s_sigusr1Fd) == 0) {
+		for (int i = 0; i < 2; ++i) {
+			int fl = ::fcntl(s_sigusr1Fd[i], F_GETFL, 0);
+			if (fl >= 0)
+				::fcntl(s_sigusr1Fd[i], F_SETFL, fl | O_NONBLOCK);
+			int fdfl = ::fcntl(s_sigusr1Fd[i], F_GETFD, 0);
+			if (fdfl >= 0)
+				::fcntl(s_sigusr1Fd[i], F_SETFD, fdfl | FD_CLOEXEC);
+		}
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = handleSigUsr1;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = SA_RESTART;
+		if (::sigaction(SIGUSR1, &sa, &s_prevSigusr1) == 0)
+			s_sigusr1Installed = true;
+		QString liveSnapPath = startOpts.snapshotPath.isEmpty()
+		                       ? QString("/tmp/qgit-snapshot.png")
+		                       : startOpts.snapshotPath;
+		QSocketNotifier* sn = new QSocketNotifier(s_sigusr1Fd[1], QSocketNotifier::Read, this);
+		QObject::connect(sn, SIGNAL(activated(int)), this, SLOT(onSnapshotSignal()));
+		this->setProperty("snapshotPath", liveSnapPath);
+		QObject::connect(this, &QObject::destroyed, []() {
+			if (s_sigusr1Installed) {
+				::sigaction(SIGUSR1, &s_prevSigusr1, NULL);
+				s_sigusr1Installed = false;
+			}
+			for (int i = 0; i < 2; ++i) {
+				if (s_sigusr1Fd[i] >= 0) {
+					::close(s_sigusr1Fd[i]);
+					s_sigusr1Fd[i] = -1;
+				}
+			}
+		});
+	}
+#endif
+	if (!startOpts.snapshotPath.isEmpty()) {
+		QString snapPath = startOpts.snapshotPath;
+		QObject::connect(git, &Git::treeIndexed, this, [this, snapPath]() {
+			QTimer::singleShot(300, this, [this, snapPath]() {
+				if (this->grab().save(snapPath)) {
+					fprintf(stderr, "qgit: saved snapshot to %s\n",
+					        snapPath.toLocal8Bit().constData());
+				} else {
+					fprintf(stderr, "qgit: failed to save snapshot to %s\n",
+					        snapPath.toLocal8Bit().constData());
+				}
+				fflush(stderr);
+			});
+		});
+	}
 	QTimer::singleShot(10, this, SLOT(initWithEventLoopActive()));
 }
 
@@ -1056,9 +1129,13 @@ void MainImpl::filterList(bool isOn, bool onlyHighlight) {
 		emit highlightPatch(isOn ? filter : "", isRegExp);
 
 	QString msg;
-	if (isOn && !onlyHighlight)
-		msg = QString("Found %1 matches. Toggle filter/highlight "
-		              "button to remove the filter").arg(matchedCnt);
+	if (isOn && !onlyHighlight) {
+		if (matchedCnt < 0)
+			msg = "Searching...";
+		else
+			msg = QString("Found %1 matches. Toggle filter/highlight "
+			              "button to remove the filter").arg(matchedCnt);
+	}
 	QApplication::postEvent(rv, new MessageEvent(msg)); // deferred message, after update
 }
 
@@ -1399,6 +1476,30 @@ void MainImpl::doUpdateRecentRepoMenu(SCRef newEntry) {
 	settings.setValue(REC_REP_KEY, newRecents);
 }
 
+static void capMenuEntries(QMenu* menu, int maxItems = 25) {
+
+	QList<QAction*> direct;
+	for (QAction* act : menu->actions()) {
+		if (QMenu* sub = act->menu())
+			capMenuEntries(sub, maxItems);
+		else if (!act->isSeparator())
+			direct.append(act);
+	}
+	if (direct.size() <= maxItems)
+		return;
+
+	for (int i = 0; i < direct.size(); i += maxItems) {
+		int end = qMin(i + maxItems, direct.size());
+		QString first = direct[i]->text();
+		QString last = direct[end - 1]->text();
+		QMenu* bucket = menu->addMenu(QString("%1 .. %2").arg(first, last));
+		for (int j = i; j < end; ++j) {
+			menu->removeAction(direct[j]);
+			bucket->addAction(direct[j]);
+		}
+	}
+}
+
 static void prepareRefSubmenu(QMenu* menu, const QStringList& refs, const QChar sep = '/') {
 
 	FOREACH_SL (it, refs) {
@@ -1420,6 +1521,7 @@ static void prepareRefSubmenu(QMenu* menu, const QStringList& refs, const QChar 
 		QAction* act = add_here->addAction(*it);
 		act->setData("Ref");
 	}
+	capMenuEntries(menu);
 }
 
 void MainImpl::doContexPopup(SCRef sha) {
@@ -1428,6 +1530,10 @@ void MainImpl::doContexPopup(SCRef sha) {
 	QMenu contextBrnMenu("Branches...", this);
 	QMenu contextRmtMenu("Remote branches...", this);
 	QMenu contextTagMenu("Tags...", this);
+	QMenu viewOptsMenu("Ref visibility...", this);
+	QMenu hideRemoteMenu("Hide remote...", this);
+	QMenu hidePrefixMenu("Hide branch prefix...", this);
+	QMenu hideTagPrefixMenu("Hide tag prefix...", this);
 
 	connect(&contextMenu, SIGNAL(triggered(QAction*)), this, SLOT(goRef_triggered(QAction*)));
 
@@ -1452,12 +1558,35 @@ void MainImpl::doContexPopup(SCRef sha) {
 	if (isFilePage && ActExternalEditor->isEnabled())
 		contextMenu.addAction(ActExternalEditor);
 
+	QAction* hideThisRefAct = nullptr;
+	QAction* hideRemotesAct = nullptr;
+	QAction* hideTagsAct = nullptr;
+	QAction* hideBranchesAct = nullptr;
+	QAction* collapseChainsAct = nullptr;
+	QAction* collapseSubtreeAct = nullptr;
+	QAction* hideRefsAct = nullptr;
+	QAction* allowRefsAct = nullptr;
+	QAction* printOptsAct = nullptr;
+	QString hideThisRefName;
+	QMap<QAction*, QString> toggleGlobActs;
+	ListView* revLv = (isRevPage && rv->tab()) ? rv->tab()->listViewLog : nullptr;
+
 	if (isRevPage) {
 		updateRevVariables(sha);
 
 		auto selected_name = revision_variables.value(SELECTED_NAME).toString();
 		auto local_branches = revision_variables.value(REV_LOCAL_BRANCHES).toStringList();
 		bool isLocalBranchSelected = !selected_name.isEmpty() && local_branches.contains(selected_name);
+
+		if (!selected_name.isEmpty()) {
+			hideThisRefName = selected_name;
+			if (hideThisRefName.startsWith("tags/"))
+				hideThisRefName = hideThisRefName.mid(5);
+			else if (hideThisRefName.startsWith("remotes/"))
+				hideThisRefName = hideThisRefName.mid(8);
+			else if (hideThisRefName.startsWith("bases/"))
+				hideThisRefName = hideThisRefName.mid(6);
+		}
 
 		if (ActCommit->isEnabled() && (sha == ZERO_SHA))
 			contextMenu.addAction(ActCommit);
@@ -1480,30 +1609,208 @@ void MainImpl::doContexPopup(SCRef sha) {
 
 		contextMenu.addSeparator();
 
-		QStringList bn(git->getAllRefNames(Git::BRANCH, Git::optOnlyLoaded));
+		RefViewOpts opts = revLv ? revLv->getRefViewOpts()
+		                         : RefViewOpts::loadEffective(qApp->arguments().mid(1));
+		QString curBrn = git->getCurrentBranchName();
+
+		QStringList bn(filterHiddenRefs(git->getAllRefNames(Git::BRANCH, Git::optOnlyLoaded), Git::BRANCH, opts, curBrn));
 		bn.sort();
 		prepareRefSubmenu(&contextBrnMenu, bn);
 		contextMenu.addMenu(&contextBrnMenu);
 		contextBrnMenu.setEnabled(bn.size() > 0);
 
-		QStringList rbn(git->getAllRefNames(Git::RMT_BRANCH, Git::optOnlyLoaded));
+		QStringList rbn(filterHiddenRefs(git->getAllRefNames(Git::RMT_BRANCH, Git::optOnlyLoaded), Git::RMT_BRANCH, opts));
 		rbn.sort();
 		prepareRefSubmenu(&contextRmtMenu, rbn);
 		contextMenu.addMenu(&contextRmtMenu);
 		contextRmtMenu.setEnabled(rbn.size() > 0);
 
-		QStringList tn(git->getAllRefNames(Git::TAG, Git::optOnlyLoaded));
+		QStringList tn(filterHiddenRefs(git->getAllRefNames(Git::TAG, Git::optOnlyLoaded), Git::TAG, opts));
 		tn.sort();
 		prepareRefSubmenu(&contextTagMenu, tn);
 		contextMenu.addSeparator();
 		contextMenu.addMenu(&contextTagMenu);
 		contextTagMenu.setEnabled(tn.size() > 0);
 
+		if (revLv) {
+			contextMenu.addSeparator();
+
+			if (!hideThisRefName.isEmpty()) {
+				hideThisRefAct = contextMenu.addAction(QString("Hide \"%1\"").arg(hideThisRefName));
+				hideThisRefAct->setData("ViewAction");
+			}
+
+			hideRemotesAct = viewOptsMenu.addAction("Hide remotes");
+			hideRemotesAct->setCheckable(true);
+			hideRemotesAct->setChecked(opts.hideRemotes);
+			hideRemotesAct->setData("ViewAction");
+
+			hideTagsAct = viewOptsMenu.addAction("Hide tags");
+			hideTagsAct->setCheckable(true);
+			hideTagsAct->setChecked(opts.hideTags);
+			hideTagsAct->setData("ViewAction");
+
+			hideBranchesAct = viewOptsMenu.addAction("Hide branches (except current)");
+			hideBranchesAct->setCheckable(true);
+			hideBranchesAct->setChecked(opts.hideBranches);
+			hideBranchesAct->setData("ViewAction");
+
+			// Per-remote toggle submenu (e.g. origin -> origin/*)
+			QSet<QString> remoteNames;
+			for (const QString& rn : git->getAllRefNames(Git::RMT_BRANCH, Git::optOnlyLoaded)) {
+				int slash = rn.indexOf('/');
+				if (slash > 0)
+					remoteNames.insert(rn.left(slash));
+			}
+			if (!remoteNames.isEmpty()) {
+				QStringList sorted = remoteNames.values();
+				sorted.sort();
+				for (const QString& rm : sorted) {
+					QString glob = rm + "/*";
+					QAction* a = hideRemoteMenu.addAction(rm);
+					a->setCheckable(true);
+					a->setChecked(opts.hideGlobs.contains(glob));
+					a->setData("ViewAction");
+					toggleGlobActs.insert(a, glob);
+				}
+				viewOptsMenu.addMenu(&hideRemoteMenu);
+			}
+
+			// Per-prefix branch toggle submenu (e.g. archive -> archive/*)
+			QSet<QString> brnPrefixes;
+			for (const QString& br : git->getAllRefNames(Git::BRANCH, Git::optOnlyLoaded)) {
+				int slash = br.indexOf('/');
+				if (slash > 0)
+					brnPrefixes.insert(br.left(slash));
+			}
+			if (!brnPrefixes.isEmpty()) {
+				QStringList sorted = brnPrefixes.values();
+				sorted.sort();
+				for (const QString& pfx : sorted) {
+					QString glob = pfx + "/*";
+					QAction* a = hidePrefixMenu.addAction(pfx + "/*");
+					a->setCheckable(true);
+					a->setChecked(opts.hideGlobs.contains(glob));
+					a->setData("ViewAction");
+					toggleGlobActs.insert(a, glob);
+				}
+				viewOptsMenu.addMenu(&hidePrefixMenu);
+			}
+
+			// Per-prefix tag toggle submenu (e.g. archive -> archive/*)
+			QSet<QString> tagPrefixes;
+			for (const QString& tg : git->getAllRefNames(Git::TAG, Git::optOnlyLoaded)) {
+				int slash = tg.indexOf('/');
+				if (slash > 0)
+					tagPrefixes.insert(tg.left(slash));
+			}
+			if (!tagPrefixes.isEmpty()) {
+				QStringList sorted = tagPrefixes.values();
+				sorted.sort();
+				for (const QString& pfx : sorted) {
+					QString glob = pfx + "/*";
+					QAction* a = hideTagPrefixMenu.addAction(pfx + "/*");
+					a->setCheckable(true);
+					a->setChecked(opts.hideGlobs.contains(glob));
+					a->setData("ViewAction");
+					toggleGlobActs.insert(a, glob);
+				}
+				viewOptsMenu.addMenu(&hideTagPrefixMenu);
+			}
+
+			collapseChainsAct = viewOptsMenu.addAction("Collapse linear chains (C)");
+			collapseChainsAct->setCheckable(true);
+			collapseChainsAct->setChecked(revLv->isCollapseChains());
+			collapseChainsAct->setData("ViewAction");
+
+			bool subCol = revLv->isSubtreeCollapsed(sha);
+			collapseSubtreeAct = viewOptsMenu.addAction(subCol ? "Expand subtree (Shift+C)" : "Collapse subtree (Shift+C)");
+			collapseSubtreeAct->setData("ViewAction");
+
+			viewOptsMenu.addSeparator();
+
+			hideRefsAct = viewOptsMenu.addAction("Hidden ref globs...");
+			hideRefsAct->setData("ViewAction");
+
+			allowRefsAct = viewOptsMenu.addAction("Allowed ref globs...");
+			allowRefsAct->setData("ViewAction");
+
+			printOptsAct = viewOptsMenu.addAction("Print QGIT_OPTS to stderr");
+			printOptsAct->setData("ViewAction");
+
+			contextMenu.addMenu(&viewOptsMenu);
+		}
+
 	}
 
 	QPoint p = QCursor::pos();
 	p += QPoint(10, 10);
-	contextMenu.exec(p);
+	QAction* chosen = contextMenu.exec(p);
+
+	if (chosen && revLv) {
+		RefViewOpts opts = revLv->getRefViewOpts();
+		if (chosen == hideThisRefAct && !hideThisRefName.isEmpty()) {
+			if (!opts.hideGlobs.contains(hideThisRefName))
+				opts.hideGlobs.append(hideThisRefName);
+			revLv->setRefViewOpts(opts, true, true);
+		} else if (chosen == hideRemotesAct) {
+			opts.hideRemotes = !opts.hideRemotes;
+			revLv->setRefViewOpts(opts, true, true);
+		} else if (chosen == hideTagsAct) {
+			opts.hideTags = !opts.hideTags;
+			revLv->setRefViewOpts(opts, true, true);
+		} else if (chosen == hideBranchesAct) {
+			opts.hideBranches = !opts.hideBranches;
+			revLv->setRefViewOpts(opts, true, true);
+		} else if (chosen == collapseChainsAct) {
+			revLv->on_toggleCollapseChains();
+		} else if (chosen == collapseSubtreeAct) {
+			revLv->toggleCollapseSubtree();
+		} else if (toggleGlobActs.contains(chosen)) {
+			QString glob = toggleGlobActs.value(chosen);
+			if (opts.hideGlobs.contains(glob))
+				opts.hideGlobs.removeAll(glob);
+			else
+				opts.hideGlobs.append(glob);
+			revLv->setRefViewOpts(opts, true, true);
+		} else if (chosen == printOptsAct) {
+			opts.printEnvToStderr();
+		} else if (chosen == hideRefsAct) {
+			bool ok = false;
+			QString cur = opts.hideGlobs.join(", ");
+			QString text = QInputDialog::getText(
+				this, "Hidden ref globs",
+				"Comma-separated globs to hide (e.g. archive/*, origin/*):",
+				QLineEdit::Normal, cur, &ok);
+			if (ok) {
+				QStringList pats;
+				for (const QString& part : text.split(',', QGIT_SPLITBEHAVIOR(SkipEmptyParts))) {
+					QString t = part.trimmed();
+					if (!t.isEmpty())
+						pats.append(t);
+				}
+				opts.hideGlobs = pats;
+				revLv->setRefViewOpts(opts, true, true);
+			}
+		} else if (chosen == allowRefsAct) {
+			bool ok = false;
+			QString cur = opts.allowGlobs.join(", ");
+			QString text = QInputDialog::getText(
+				this, "Allowed ref globs",
+				"Comma-separated globs to always show (overrides --hide, e.g. v6.*, akpm/*):",
+				QLineEdit::Normal, cur, &ok);
+			if (ok) {
+				QStringList pats;
+				for (const QString& part : text.split(',', QGIT_SPLITBEHAVIOR(SkipEmptyParts))) {
+					QString t = part.trimmed();
+					if (!t.isEmpty())
+						pats.append(t);
+				}
+				opts.allowGlobs = pats;
+				revLv->setRefViewOpts(opts, true, true);
+			}
+		}
+	}
 
 	// remove selected ref name after showing the popup
 	revision_variables.remove(SELECTED_NAME);
@@ -2523,4 +2830,24 @@ bool MainImpl::confirmGitOperation(const QString& title, const QString& text, QM
 						QMessageBox::Yes|QMessageBox::No, this);
 
 	return msgBox.exec() == QMessageBox::Yes;
+}
+
+void MainImpl::onSnapshotSignal() {
+#ifndef Q_OS_WIN32
+	char buf[64];
+	while (::read(s_sigusr1Fd[1], buf, sizeof(buf)) > 0) {
+		// drain queued signals
+	}
+	QString liveSnapPath = property("snapshotPath").toString();
+	if (liveSnapPath.isEmpty())
+		liveSnapPath = QString("/tmp/qgit-snapshot.png");
+	if (this->grab().save(liveSnapPath)) {
+		fprintf(stderr, "qgit: saved snapshot to %s\n",
+		        liveSnapPath.toLocal8Bit().constData());
+	} else {
+		fprintf(stderr, "qgit: failed to save snapshot to %s\n",
+		        liveSnapPath.toLocal8Bit().constData());
+	}
+	fflush(stderr);
+#endif
 }
