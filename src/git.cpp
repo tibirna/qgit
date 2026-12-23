@@ -2654,6 +2654,7 @@ void Git::loadFileNames() {
         }
         indexTree(); // we are sure data loading is finished at this point
         qint64 idxMs = doTrace ? tStep.restart() : 0;
+        emit treeIndexed();
 
         int revCnt = 0;
         QString diffTreeBuf;
