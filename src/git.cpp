@@ -3081,13 +3081,45 @@ void Git::mergeBranches(Rev* p, const Rev* r) {
         if (p->descBrnMaster == r_descBrnMaster || r_descBrnMaster == -1)
                 return;
 
-        // we want all the descendant branches, so just avoid duplicates
+        // descBranches vectors stay sorted by orderIdx because indexTree() walks
+        // i = 0..cnt-1 monotonically. Fast-check subset in O(|src1|+|src2|) first.
         const QVector<int>& src1 = revLookup(revData->revOrder[p->descBrnMaster])->descBranches;
         const QVector<int>& src2 = revLookup(revData->revOrder[r_descBrnMaster])->descBranches;
-        QVector<int> dst(src1);
-        for (int i = 0; i < src2.count(); i++)
-                if (std::find(src1.constBegin(), src1.constEnd(), src2[i]) == src1.constEnd())
-                        dst.append(src2[i]);
+        const int n1 = src1.count();
+        const int n2 = src2.count();
+        int i1 = 0, i2 = 0;
+        while (i1 < n1 && i2 < n2) {
+                if (src1[i1] < src2[i2]) {
+                        ++i1;
+                } else if (src1[i1] == src2[i2]) {
+                        ++i1;
+                        ++i2;
+                } else {
+                        break; // src2[i2] is missing from src1
+                }
+        }
+        if (i2 == n2)
+                return;
+
+        QVector<int> dst;
+        dst.reserve(n1 + (n2 - i2));
+        i1 = 0;
+        i2 = 0;
+        while (i1 < n1 && i2 < n2) {
+                if (src1[i1] < src2[i2]) {
+                        dst.append(src1[i1++]);
+                } else if (src2[i2] < src1[i1]) {
+                        dst.append(src2[i2++]);
+                } else {
+                        dst.append(src1[i1]);
+                        ++i1;
+                        ++i2;
+                }
+        }
+        while (i1 < n1)
+                dst.append(src1[i1++]);
+        while (i2 < n2)
+                dst.append(src2[i2++]);
 
         p->descBranches = dst;
         p->descBrnMaster = p->orderIdx;
@@ -3124,12 +3156,13 @@ void Git::mergeNearTags(bool down, Rev* p, const Rev* r, const QHash<QPair<uint,
                                 break;
                         }
                         QPair<uint, uint> key = qMakePair((uint)src2[s2], (uint)src1[s1]);
+                        QHash<QPair<uint, uint>, bool>::const_iterator it = dm.constFind(key);
 
-                        if (!dm.contains(key)) { // could be empty if all tags are independent
+                        if (it == dm.constEnd()) { // could be empty if all tags are independent
                                 add = true; // could be an independent path
                                 continue;
                         }
-                        add = (down && dm[key]) || (!down && !dm[key]);
+                        add = (down && it.value()) || (!down && !it.value());
                         if (add)
                                 dst[s1] = -1; // mark for removing
                         else
