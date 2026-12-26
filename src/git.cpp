@@ -3144,7 +3144,9 @@ void Git::mergeNearTags(bool down, Rev* p, const Rev* r, const QHash<QPair<uint,
         const ShaString& sha2 = down ? ro[r_descRefsMaster] : ro[r_ancRefsMaster];
         const QVector<int>& src1 = down ? revLookup(sha1)->descRefs : revLookup(sha1)->ancRefs;
         const QVector<int>& src2 = down ? revLookup(sha2)->descRefs : revLookup(sha2)->ancRefs;
-        QVector<int> dst(src1);
+        QVector<int> dst;
+        bool dstCopied = false;
+        int removed = 0;
 
         for (int s2 = 0; s2 < src2.count(); s2++) {
 
@@ -3163,21 +3165,41 @@ void Git::mergeNearTags(bool down, Rev* p, const Rev* r, const QHash<QPair<uint,
                                 continue;
                         }
                         add = (down && it.value()) || (!down && !it.value());
-                        if (add)
-                                dst[s1] = -1; // mark for removing
-                        else
+                        if (add) {
+                                if (!dstCopied) {
+                                        dst = src1;
+                                        dstCopied = true;
+                                }
+                                if (dst[s1] != -1) {
+                                        dst[s1] = -1; // mark for removing
+                                        ++removed;
+                                }
+                        } else
                                 break;
                 }
-                if (add)
+                if (add) {
+                        if (!dstCopied) {
+                                dst = src1;
+                                dstCopied = true;
+                        }
                         dst.append(src2[s2]);
+                }
         }
+        if (!dstCopied)
+                return; // src2 changed nothing; keep existing nearRefsMaster sharing
+
         QVector<int>& nearRefs = (down ? p->descRefs : p->ancRefs);
         int& nearRefsMaster = (down ? p->descRefsMaster : p->ancRefsMaster);
 
-        nearRefs.clear();
-        for (int s2 = 0; s2 < dst.count(); s2++)
-                if (dst[s2] != -1)
-                        nearRefs.append(dst[s2]);
+        if (removed == 0) {
+                nearRefs = dst;
+        } else {
+                nearRefs.clear();
+                nearRefs.reserve(dst.count() - removed);
+                for (int s2 = 0; s2 < dst.count(); s2++)
+                        if (dst[s2] != -1)
+                                nearRefs.append(dst[s2]);
+        }
 
         nearRefsMaster = p->orderIdx;
 }
