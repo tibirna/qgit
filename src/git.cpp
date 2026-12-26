@@ -6,6 +6,8 @@
 	Copyright: See COPYING file that comes with this distribution
 
 */
+#include <QElapsedTimer>
+#include <cstdio>
 #include <QApplication>
 #include <QDateTime>
 #include <QDir>
@@ -2631,9 +2633,27 @@ void Git::loadFileCache() {
         }
 }
 
+static bool slowTraceEnabled() {
+
+        static int cached = -1;
+        if (cached < 0) {
+                QByteArray env = qgetenv("QGIT_SLOW_EVENT_MS");
+                bool ok = false;
+                cached = (!env.isEmpty() && env.toLongLong(&ok) > 0 && ok) ? 1 : 0;
+        }
+        return cached == 1;
+}
+
 void Git::loadFileNames() {
 
+        bool doTrace = slowTraceEnabled();
+        QElapsedTimer tTotal, tStep;
+        if (doTrace) {
+                tTotal.start();
+                tStep.start();
+        }
         indexTree(); // we are sure data loading is finished at this point
+        qint64 idxMs = doTrace ? tStep.restart() : 0;
 
         int revCnt = 0;
         QString diffTreeBuf;
@@ -2646,6 +2666,15 @@ void Git::loadFileNames() {
                                 revCnt++;
                         }
                 }
+        }
+        if (doTrace) {
+                qint64 prepMs = tStep.elapsed();
+                fprintf(stderr, "qgit: trace loadFileNames: total=%lld ms (indexTree=%lld ms, diffTreePrep=%lld ms, %d/%d revs)\n",
+                        static_cast<long long>(tTotal.elapsed()),
+                        static_cast<long long>(idxMs),
+                        static_cast<long long>(prepMs),
+                        revCnt, revData->revOrder.count());
+                fflush(stderr);
         }
         if (!diffTreeBuf.isEmpty()) {
                 filesLoadingPending = filesLoadingCurSha = "";
@@ -3126,6 +3155,13 @@ void Git::indexTree() {
         if (ro.count() == 0)
                 return;
 
+        bool doTrace = slowTraceEnabled();
+        QElapsedTimer tTotal, tPart;
+        qint64 mergeBrNs = 0, mergeTagDownNs = 0, mergeTagUpNs = 0, descMapNs = 0;
+        int mergeBrCnt = 0, mergeTagDownCnt = 0, mergeTagUpCnt = 0;
+        if (doTrace)
+                tTotal.start();
+
         // we keep the pairs(x, y). Value is true if x is
         // ancestor of y or false if y is ancestor of x
         QHash<QPair<uint, uint>, bool> descMap;
@@ -3150,7 +3186,9 @@ void Git::indexTree() {
                         rr->descBranches.append(i);
                 }
                 if (isT) {
+                        if (doTrace) tPart.start();
                         updateDescMap(r, i, descMap, descVect);
+                        if (doTrace) descMapNs += tPart.nsecsElapsed();
                         Rev* rr = const_cast<Rev*>(r);
                         rr->descRefs.clear();
                         rr->descRefs.append(i);
@@ -3163,13 +3201,19 @@ void Git::indexTree() {
 
                                 if (p->descBrnMaster == -1)
                                         p->descBrnMaster = isB ? r->orderIdx : r->descBrnMaster;
-                                else
+                                else {
+                                        if (doTrace) tPart.start();
                                         mergeBranches(p, r);
+                                        if (doTrace) { mergeBrNs += tPart.nsecsElapsed(); ++mergeBrCnt; }
+                                }
 
                                 if (p->descRefsMaster == -1)
                                         p->descRefsMaster = isT ? r->orderIdx : r->descRefsMaster;
-                                else
+                                else {
+                                        if (doTrace) tPart.start();
                                         mergeNearTags(optGoDown, p, r, descMap);
+                                        if (doTrace) { mergeTagDownNs += tPart.nsecsElapsed(); ++mergeTagDownCnt; }
+                                }
                         }
                 }
         }
@@ -3190,10 +3234,25 @@ void Git::indexTree() {
                         if (c) {
                                 if (c->ancRefsMaster == -1)
                                         c->ancRefsMaster = isTag ? r->orderIdx:r->ancRefsMaster;
-                                else
+                                else {
+                                        if (doTrace) tPart.start();
                                         mergeNearTags(!optGoDown, c, r, descMap);
+                                        if (doTrace) { mergeTagUpNs += tPart.nsecsElapsed(); ++mergeTagUpCnt; }
+                                }
                         }
                 }
+        }
+        if (doTrace) {
+                fprintf(stderr,
+                        "qgit: trace indexTree: %lld ms (%d revs) | "
+                        "mergeBranches=%lld ms (%d) | mergeNearTagsDown=%lld ms (%d) | "
+                        "mergeNearTagsUp=%lld ms (%d) | updateDescMap=%lld ms\n",
+                        static_cast<long long>(tTotal.elapsed()), ro.count(),
+                        static_cast<long long>(mergeBrNs / 1000000), mergeBrCnt,
+                        static_cast<long long>(mergeTagDownNs / 1000000), mergeTagDownCnt,
+                        static_cast<long long>(mergeTagUpNs / 1000000), mergeTagUpCnt,
+                        static_cast<long long>(descMapNs / 1000000));
+                fflush(stderr);
         }
 }
 
