@@ -173,6 +173,7 @@ private slots:
 
 private:
 	void clearWorker();
+	void resetProxyFilter(FileHistory* fh);
 	bool isMatch(int row) const;
 	bool isMatch(SCRef sha) const;
 	bool isMatch(const Rev* r) const;

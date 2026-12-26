@@ -12,6 +12,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPixmap>
+#include <QScrollBar>
 #include <QShortcut>
 #include <QDrag>
 #include <QUrl>
@@ -1345,6 +1346,65 @@ void ListViewProxy::clearWorker() {
 	}
 }
 
+void ListViewProxy::resetProxyFilter(FileHistory* fh) {
+
+	if (!fh)
+		return;
+	if (sourceModel() != fh) {
+		setSourceModel(fh);
+		return;
+	}
+	// QSortFilterProxyModel::invalidateFilter() removes each hidden interval
+	// separately and rebuilds source_to_proxy per interval (O(N^2)). Reset
+	// the source model on larger histories for a single O(N) mapping pass,
+	// preserving QHeaderView column widths and ANN_ID_COL visibility.
+	if (fh->rowCount() > 1000) {
+		ListView* lv = static_cast<ListView*>(parent());
+		QHeaderView* hv = lv ? lv->header() : nullptr;
+		QVector<int> widths;
+		bool idHidden = true;
+		int curTopY = -1;
+		QString curSha;
+		if (hv) {
+			idHidden = lv->isColumnHidden(ANN_ID_COL);
+			const int cols = hv->count();
+			widths.reserve(cols);
+			for (int c = 0; c < cols; ++c)
+				widths.append(hv->sectionSize(c));
+		}
+		if (lv) {
+			QModelIndex cur = lv->currentIndex();
+			if (cur.isValid()) {
+				curSha = lv->sha(cur.row());
+				QRect vr = lv->visualRect(cur);
+				if (vr.isValid())
+					curTopY = vr.top();
+			}
+		}
+		setSourceModel(NULL);
+		setSourceModel(fh);
+		if (hv && !widths.isEmpty()) {
+			for (int c = 0; c < widths.size() && c < hv->count(); ++c) {
+				if (widths[c] > 0)
+					hv->resizeSection(c, widths[c]);
+			}
+			lv->setColumnHidden(ANN_ID_COL, idHidden);
+		}
+		if (lv && !curSha.isEmpty()) {
+			int newRow = lv->row(curSha);
+			if (newRow >= 0 && curTopY >= 0 && lv->verticalScrollBar()) {
+				int rh = lv->sizeHintForRow(0);
+				if (rh > 0) {
+					int target = newRow - (curTopY / rh);
+					lv->verticalScrollBar()->setValue(qMax(0, target));
+				}
+			}
+		}
+		return;
+	}
+	invalidateFilter();
+}
+
 void ListViewProxy::onSearchFinished(const ShaSet& results) {
 
 	isParallelSearch = false;
@@ -1358,10 +1418,7 @@ void ListViewProxy::onSearchFinished(const ShaSet& results) {
 	SCRef cur = lv->sha(lv->currentIndex().row());
 
 	isHighLight = false; // temporarily disable highlight for scan
-	if (sourceModel() != fh)
-		setSourceModel(fh);
-	else
-		invalidateFilter();
+	resetProxyFilter(fh);
 	lv->setModel(this);
 	lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
 
@@ -1468,10 +1525,7 @@ int ListViewProxy::setFilter(bool isOn, bool h, SCRef fl, int cn, ShaSet* s) {
 	if (isHighLight || cn == SHA_MAP_COL || cn == -1) {
 		// Highlights don't hide rows, SHA_MAP_COL already has shaSet,
 		// and colNum == -1 (FileView) uses non-thread-safe Domain::isMatch()
-		if (sourceModel() != fh)
-			setSourceModel(fh);
-		else
-			invalidateFilter();
+		resetProxyFilter(fh);
 		lv->setModel(this);
 		lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
 		return rowCount();
