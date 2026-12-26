@@ -42,6 +42,9 @@ public:
   virtual bool hasChildren(const QModelIndex& par = QModelIndex()) const;
   virtual int columnCount(const QModelIndex&) const { return 6; }
 
+signals:
+  void aboutToClear();
+
 public slots:
   void on_changeFont(const QFont&);
 

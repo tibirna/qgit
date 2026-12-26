@@ -6,6 +6,7 @@
 
 */
 
+#include <QApplication>
 #include <QSettings>
 #if QT_VERSION >= QT_VERSION_CHECK(5, 0, 0)
 	#include <QCommandLineParser>
@@ -14,10 +15,10 @@
 	#include <QMetaEnum>
 	#include <QThread>
 	#include <QTimerEvent>
+	#include <QVector>
 	#include <algorithm>
 	#include <cstdio>
 #else
-	#include <QApplication>
 	#include <QCoreApplication>
 	#include <QStringList>
 	#include <iostream>
@@ -37,7 +38,7 @@ using namespace QGit;
 class QGitApp : public QApplication {
 public:
 	QGitApp(int& argc, char** argv)
-	    : QApplication(argc, argv), slowMs(0), summaryMs(10000), depth(0), totalSlow(0) {
+	    : QApplication(argc, argv), slowMs(0), summaryMs(10000), totalSlow(0) {
 		QByteArray env = qgetenv("QGIT_SLOW_EVENT_MS");
 		if (!env.isEmpty()) {
 			bool ok = false;
@@ -49,7 +50,7 @@ public:
 		if (!senv.isEmpty()) {
 			bool ok = false;
 			qint64 val = senv.toLongLong(&ok);
-			if (ok && val > 0)
+			if (ok && val >= 0)
 				summaryMs = val;
 		}
 		if (slowMs > 0)
@@ -76,23 +77,33 @@ public:
 		                  : "<null>";
 		QByteArray name = receiver ? receiver->objectName().toLocal8Bit() : QByteArray();
 
-		QElapsedTimer timer;
-		timer.start();
-		qint64 prevNested = (depth > 0) ? nestedStack.last() : 0;
-		nestedStack.append(0);
-		++depth;
+		struct FrameGuard {
+			QVector<qint64>& stack;
+			QElapsedTimer timer;
+			qint64 wallNs;
+			qint64 childNs;
+			bool popped;
+			explicit FrameGuard(QVector<qint64>& s) : stack(s), wallNs(0), childNs(0), popped(false) {
+				stack.append(0);
+				timer.start();
+			}
+			void pop() {
+				if (popped)
+					return;
+				popped = true;
+				wallNs = timer.nsecsElapsed();
+				childNs = stack.takeLast();
+				if (!stack.isEmpty())
+					stack.last() += wallNs;
+			}
+			~FrameGuard() { pop(); }
+		};
 
+		FrameGuard frame(nestedStack);
 		bool ret = QApplication::notify(receiver, event);
+		frame.pop();
 
-		qint64 wallNs = timer.nsecsElapsed();
-		qint64 childNs = nestedStack.takeLast();
-		--depth;
-		if (depth > 0)
-			nestedStack.last() = prevNested + wallNs;
-		else
-			Q_UNUSED(prevNested);
-
-		qint64 selfMs = (wallNs - childNs) / 1000000;
+		qint64 selfMs = (frame.wallNs - frame.childNs) / 1000000;
 		if (selfMs >= slowMs) {
 			const char* evName = nullptr;
 			switch (evType) {
@@ -183,7 +194,6 @@ private:
 
 	qint64 slowMs;
 	qint64 summaryMs;
-	int depth;
 	int totalSlow;
 	QVector<qint64> nestedStack;
 	QHash<QByteArray, Bucket> buckets;

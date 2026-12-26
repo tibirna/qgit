@@ -307,8 +307,11 @@ public:
 	}
 };
 
+#if QT_VERSION >= 0x060000
 class QRegularExpression;
+#else
 class QRegExp;
+#endif
 
 class Rev {
 	// prevent implicit C++ compiler defaults
@@ -319,7 +322,11 @@ public:
 	Rev(const QByteArray& b, uint s, int idx, int* next, bool withDiff)
 	    : orderIdx(idx), ba(b), start(s) {
 
+#if QT_VERSION >= 0x050000
 		indexed.storeRelease(0);
+#else
+		indexed.testAndSetOrdered(1, 0);
+#endif
 		isDiffCache = isApplied = isUnApplied = false;
 		descRefsMaster = ancRefsMaster = descBrnMaster = -1;
 		*next = indexData(true, withDiff);
@@ -347,9 +354,9 @@ public:
 	const QString longLog() const { setup(); return mid(lLogStart, lLogLen); }
 	const QString diff() const { setup(); return mid(diffStart, diffLen); }
 #if QT_VERSION >= 0x060000
-	bool contains(const QString& text, int col, const QRegularExpression* re = nullptr) const;
+	bool contains(const QString& text, int col, const QRegularExpression* re = NULL) const;
 #else
-	bool contains(const QString& text, int col, const QRegExp* re = nullptr) const;
+	bool contains(const QString& text, int col, const QRegExp* re = NULL) const;
 #endif
 
         QVector<int> lanes, children;

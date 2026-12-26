@@ -23,6 +23,7 @@ class FileHistory;
 class ListViewProxy;
 
 class ListView: public QTreeView {
+	friend class ListViewProxy;
 Q_OBJECT
 	struct DropInfo;
 public:
@@ -60,6 +61,8 @@ public slots:
 	void on_changeFont(const QFont& f);
 	void on_keyUp();
 	void on_keyDown();
+	bool isSearchRunning() const;
+	void markSearchDirty();
 
 protected:
 	virtual void mousePressEvent(QMouseEvent* e);
@@ -89,6 +92,7 @@ private:
 	ListViewProxy* lp;
 	unsigned long secs;
 	bool filterNextContextMenuRequest;
+	bool isResettingProxy;
 	QString lastRefName; // last ref name clicked on
 	DropInfo *dropInfo; // struct describing to-be-dropped content
 };
@@ -130,19 +134,32 @@ class SearchWorker : public QObject {
 Q_OBJECT
 public:
 #if QT_VERSION >= 0x060000
-	SearchWorker(QVector<const Rev*> revs, SCRef fl, const QRegularExpression& re, int cn);
+	SearchWorker(QVector<const Rev*> revs, SCRef fl, const QRegularExpression& re, int cn, uint gen);
 #else
-	SearchWorker(QVector<const Rev*> revs, SCRef fl, const QRegExp& re, int cn);
+	SearchWorker(QVector<const Rev*> revs, SCRef fl, const QRegExp& re, int cn, uint gen);
 #endif
-	void stop() { stopped.storeRelease(1); }
+	void stop() {
+#if QT_VERSION >= 0x050000
+		stopped.storeRelease(1);
+#else
+		stopped.testAndSetRelease(0, 1);
+#endif
+	}
 
 signals:
-	void finished(const ShaSet& results);
+	void finished(const ShaSet& results, uint generation);
 
 public slots:
 	void process();
 
 private:
+	bool isStopped() const {
+#if QT_VERSION >= 0x050000
+		return stopped.loadAcquire() != 0;
+#else
+		return stopped.fetchAndAddAcquire(0) != 0;
+#endif
+	}
 	bool isMatch(const Rev* r) const;
 
 	QVector<const Rev*> revs;
@@ -153,6 +170,7 @@ private:
 	QRegExp filter;
 #endif
 	int colNum;
+	uint generation;
 	bool isLiteral;
 	QAtomicInt stopped;
 };
@@ -164,18 +182,23 @@ public:
 	~ListViewProxy();
 	int setFilter(bool isOn, bool highlight, SCRef filter, int colNum, ShaSet* s);
 	bool isHighlighted(int row) const;
+	bool isSearchRunning() const { return isParallelSearch; }
+	void markSearchDirty() { searchDirty = true; }
+
+public slots:
+	void cancelSearch();
 
 protected:
 	virtual bool filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const;
 
 private slots:
-	void onSearchFinished(const ShaSet& results);
+	void onSearchFinished(const ShaSet& results, uint generation);
 
 private:
 	void clearWorker();
+	void startSearchWorker(FileHistory* fh);
 	void resetProxyFilter(FileHistory* fh);
 	bool isMatch(int row) const;
-	bool isMatch(SCRef sha) const;
 	bool isMatch(const Rev* r) const;
 
 	Domain* d;
@@ -183,6 +206,8 @@ private:
 	bool isHighLight;
 	bool isParallelSearch;
 	bool hasSearchResults;
+	bool searchDirty;
+	uint searchGeneration;
 #if QT_VERSION >= 0x060000
 	QRegularExpression filter;
 #else

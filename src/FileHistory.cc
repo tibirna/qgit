@@ -84,6 +84,7 @@ void FileHistory::flushTail() {
     dbp("ASSERT in FileHistory::flushTail(), earlyOutputCnt is %1", earlyOutputCnt);
     return;
   }
+  emit aboutToClear();
   int cnt = revOrder.count() - earlyOutputCnt + 1;
   beginResetModel();
   while (cnt > 0) {
@@ -113,6 +114,7 @@ void FileHistory::clear(bool complete) {
     return;
   }
   git->cancelDataLoading(this);
+  emit aboutToClear();
 
   beginResetModel();
   qDeleteAll(revs);

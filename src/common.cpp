@@ -215,19 +215,33 @@ int Rev::indexData(bool quick, bool withDiff) const {
             lLogStart = lLogLen = 0;
         }
     }
+#if QT_VERSION >= 0x050000
     indexed.storeRelease(1);
+#else
+    indexed.testAndSetRelease(0, 1);
+#endif
     return ++revEnd;
 }
 
+static QMutex s_revIndexMutex;
+
 void Rev::setup() const {
 
+#if QT_VERSION >= 0x050000
     if (indexed.loadAcquire())
         return;
 
-    static QMutex indexMutex;
-    QMutexLocker locker(&indexMutex);
+    QMutexLocker locker(&s_revIndexMutex);
     if (!indexed.loadAcquire())
         indexData(false, false);
+#else
+    if (indexed.fetchAndAddAcquire(0))
+        return;
+
+    QMutexLocker locker(&s_revIndexMutex);
+    if (!indexed.fetchAndAddAcquire(0))
+        indexData(false, false);
+#endif
 }
 
 #if QT_VERSION >= 0x060000
@@ -249,8 +263,15 @@ bool Rev::contains(const QString& text, int col, const QRegExp* re) const {
 		s = lLogStart;
 		l = lLogLen;
 	} else if (col == QGit::COMMIT_COL) {
-		s = shaStart;
-		l = 40;
+		QString target = midSha(shaStart, 40);
+		if (re) {
+#if QT_VERSION >= 0x060000
+			return re->match(target).hasMatch();
+#else
+			return target.contains(*re);
+#endif
+		}
+		return target.contains(text, Qt::CaseInsensitive);
 	} else
 		return false;
 
