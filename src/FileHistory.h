@@ -26,6 +26,7 @@ public:
   ~FileHistory();
   void clear(bool complete = true);
   const QString sha(int row) const;
+  const Rev* revAt(int row) const;
   int row(SCRef sha) const;
   const QStringList fileNames() const { return fNames; }
   void resetFileNames(SCRef fn);
@@ -40,6 +41,9 @@ public:
   virtual int rowCount(const QModelIndex& par = QModelIndex()) const;
   virtual bool hasChildren(const QModelIndex& par = QModelIndex()) const;
   virtual int columnCount(const QModelIndex&) const { return 6; }
+
+signals:
+  void aboutToClear();
 
 public slots:
   void on_changeFont(const QFont&);

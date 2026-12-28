@@ -73,12 +73,18 @@ const QString FileHistory::sha(int row) const {
   return (row < 0 || row >= rowCnt ? "" : QString(revOrder.at(row)));
 }
 
+const Rev* FileHistory::revAt(int row) const {
+
+  return (row < 0 || row >= rowCnt ? NULL : revs.value(revOrder.at(row)));
+}
+
 void FileHistory::flushTail() {
 
   if (earlyOutputCnt < 0 || earlyOutputCnt >= revOrder.count()) {
     dbp("ASSERT in FileHistory::flushTail(), earlyOutputCnt is %1", earlyOutputCnt);
     return;
   }
+  emit aboutToClear();
   int cnt = revOrder.count() - earlyOutputCnt + 1;
   beginResetModel();
   while (cnt > 0) {
@@ -108,6 +114,7 @@ void FileHistory::clear(bool complete) {
     return;
   }
   git->cancelDataLoading(this);
+  emit aboutToClear();
 
   beginResetModel();
   qDeleteAll(revs);

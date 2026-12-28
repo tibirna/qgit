@@ -957,8 +957,12 @@ void MainImpl::newRevsAdded(const FileHistory* fh, const QVector<ShaString>&) {
 	if (!git->isMainHistory(fh))
 		return;
 
-	if (ActSearchAndFilter->isChecked())
-		ActSearchAndFilter_toggled(true); // filter again on new arrived data
+	if (ActSearchAndFilter->isChecked()) {
+		if (rv && rv->tab()->listViewLog->isSearchRunning())
+			rv->tab()->listViewLog->markSearchDirty();
+		else
+			ActSearchAndFilter_toggled(true); // filter again on new arrived data
+	}
 
 	if (ActSearchAndHighlight->isChecked())
 		ActSearchAndHighlight_toggled(true); // filter again on new arrived data
@@ -1056,9 +1060,13 @@ void MainImpl::filterList(bool isOn, bool onlyHighlight) {
 		emit highlightPatch(isOn ? filter : "", isRegExp);
 
 	QString msg;
-	if (isOn && !onlyHighlight)
-		msg = QString("Found %1 matches. Toggle filter/highlight "
-		              "button to remove the filter").arg(matchedCnt);
+	if (isOn && !onlyHighlight) {
+		if (matchedCnt < 0)
+			msg = "Searching...";
+		else
+			msg = QString("Found %1 matches. Toggle filter/highlight "
+			              "button to remove the filter").arg(matchedCnt);
+	}
 	QApplication::postEvent(rv, new MessageEvent(msg)); // deferred message, after update
 }
 

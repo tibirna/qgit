@@ -12,10 +12,12 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPixmap>
+#include <QScrollBar>
 #include <QShortcut>
 #include <QDrag>
 #include <QUrl>
 #include <QSettings>
+#include <QThread>
 #include "FileHistory.h"
 #include "domain.h"
 #include "mainimpl.h"
@@ -28,7 +30,7 @@ uint refTypeFromName(SCRef name);
 
 using namespace QGit;
 
-ListView::ListView(QWidget* parent) : QTreeView(parent), d(NULL), git(NULL), fh(NULL), lp(NULL), dropInfo(NULL) {}
+ListView::ListView(QWidget* parent) : QTreeView(parent), d(NULL), git(NULL), fh(NULL), lp(NULL), isResettingProxy(false), dropInfo(NULL) {}
 
 void ListView::setup(Domain* dm, Git* g) {
 
@@ -37,6 +39,7 @@ void ListView::setup(Domain* dm, Git* g) {
 	fh = d->model();
 	st = &(d->st);
 	filterNextContextMenuRequest = false;
+	isResettingProxy = false;
 
 	setFont(QGit::STD_FONT);
 
@@ -271,6 +274,9 @@ bool ListView::update() {
 }
 
 void ListView::currentChanged(const QModelIndex& index, const QModelIndex&) {
+
+	if (isResettingProxy)
+		return;
 
 	SCRef selRev = sha(index.row());
 	if (st->sha() != selRev) { // to avoid looping
@@ -699,6 +705,7 @@ void ListView::on_customContextMenuRequested(const QPoint& pos) {
 	if (filterNextContextMenuRequest) {
 		// event filter does not work on them
 		filterNextContextMenuRequest = false;
+	isResettingProxy = false;
 		return;
 	}
 	emit contextMenu(sha(index.row()), POPUP_LIST_EV);
@@ -1276,26 +1283,232 @@ void ListViewDelegate::addTextPixmap(QPixmap** pp, SCRef txt, const QStyleOption
 
 // *****************************************************************************
 
+bool ListView::isSearchRunning() const {
+
+	return lp && lp->isSearchRunning();
+}
+
+void ListView::markSearchDirty() {
+
+	if (lp)
+		lp->markSearchDirty();
+}
+
 ListViewProxy::ListViewProxy(QObject* p, Domain * dm, Git * g) : QSortFilterProxyModel(p) {
 
 	d = dm;
 	git = g;
 	colNum = 0;
 	isHighLight = false;
+	isParallelSearch = false;
+	hasSearchResults = false;
+	searchDirty = false;
+	searchGeneration = 0;
+	worker = NULL;
+	workerThread = NULL;
+	qRegisterMetaType<ShaSet>("ShaSet");
 	setDynamicSortFilter(false);
+	if (d && d->model())
+		connect(d->model(), SIGNAL(aboutToClear()), this, SLOT(cancelSearch()), Qt::DirectConnection);
 }
 
-bool ListViewProxy::isMatch(SCRef sha) const {
+ListViewProxy::~ListViewProxy() {
+
+	cancelSearch();
+}
+
+void ListViewProxy::cancelSearch() {
+
+	++searchGeneration;
+	isParallelSearch = false;
+	searchDirty = false;
+	clearWorker();
+}
+
+#if QT_VERSION >= 0x060000
+SearchWorker::SearchWorker(QVector<const Rev*> r, SCRef fl, const QRegularExpression& re, int cn, uint gen)
+#else
+SearchWorker::SearchWorker(QVector<const Rev*> r, SCRef fl, const QRegExp& re, int cn, uint gen)
+#endif
+	: revs(r), filterString(fl), filter(re), colNum(cn), generation(gen) {
+
+	isLiteral = !filterString.contains('*') && !filterString.contains('?') &&
+	            !filterString.contains('[');
+#if QT_VERSION >= 0x050000
+	stopped.storeRelease(0);
+#else
+	stopped.testAndSetOrdered(1, 0);
+#endif
+}
+
+void SearchWorker::process() {
+
+	ShaSet results;
+	const int count = revs.size();
+	for (int i = 0; i < count; ++i) {
+		if (isStopped())
+			return;
+
+		const Rev* r = revs[i];
+		if (isMatch(r))
+			results.insert(r->sha());
+	}
+	if (!isStopped())
+		emit finished(results, generation);
+}
+
+bool SearchWorker::isMatch(const Rev* r) const {
+
+	return (r && r->contains(filterString, colNum, isLiteral ? NULL : &filter));
+}
+
+void ListViewProxy::clearWorker() {
+
+	if (worker) {
+		worker->stop();
+		disconnect(worker, SIGNAL(finished(ShaSet,uint)), this, SLOT(onSearchFinished(ShaSet,uint)));
+
+		workerThread->quit();
+		workerThread->wait();
+
+		delete worker;
+		delete workerThread;
+		worker = NULL;
+		workerThread = NULL;
+	}
+}
+
+void ListViewProxy::startSearchWorker(FileHistory* fh) {
+
+	// Snapshot Rev pointers on the UI thread so SearchWorker never touches
+	// FileHistory's QHash/QVector while DataLoader appends commits.
+	QVector<const Rev*> snapshot;
+	const int rowCnt = fh->rowCount();
+	snapshot.reserve(rowCnt);
+	for (int i = 0; i < rowCnt; ++i)
+		snapshot.append(fh->revAt(i));
+
+	isParallelSearch = true;
+	searchDirty = false;
+	const uint gen = ++searchGeneration;
+	workerThread = new QThread();
+	worker = new SearchWorker(snapshot, filterString, filter, colNum, gen);
+	worker->moveToThread(workerThread);
+
+	QObject::connect(workerThread, SIGNAL(started()), worker, SLOT(process()));
+	QObject::connect(worker, SIGNAL(finished(ShaSet,uint)), this, SLOT(onSearchFinished(ShaSet,uint)));
+
+	workerThread->start();
+}
+
+void ListViewProxy::resetProxyFilter(FileHistory* fh) {
+
+	if (!fh)
+		return;
+	// QSortFilterProxyModel::invalidateFilter() removes each hidden interval
+	// separately and rebuilds source_to_proxy per interval (O(N^2)). Reset
+	// the source model on larger histories for a single O(N) mapping pass,
+	// preserving QHeaderView column widths, ANN_ID_COL visibility, and
+	// viewport scroll position across both initial attach and resets.
+	if (fh->rowCount() > 1000) {
+		ListView* lv = static_cast<ListView*>(parent());
+		QHeaderView* hv = lv ? lv->header() : NULL;
+		QVector<int> widths;
+		bool idHidden = true;
+		int curTopY = -1;
+		QString curSha;
+		if (hv) {
+			idHidden = lv->isColumnHidden(ANN_ID_COL);
+			const int cols = hv->count();
+			widths.reserve(cols);
+			for (int c = 0; c < cols; ++c)
+				widths.append(hv->sectionSize(c));
+		}
+		if (lv) {
+			QModelIndex cur = lv->currentIndex();
+			if (cur.isValid()) {
+				curSha = lv->sha(cur.row());
+				QRect vr = lv->visualRect(cur);
+				if (vr.isValid())
+					curTopY = vr.top();
+			}
+		}
+		const bool prevResetting = lv ? lv->isResettingProxy : false;
+		if (lv)
+			lv->isResettingProxy = true;
+		if (sourceModel() == fh)
+			setSourceModel(NULL);
+		setSourceModel(fh);
+		if (lv)
+			lv->isResettingProxy = prevResetting;
+		if (hv && !widths.isEmpty()) {
+			for (int c = 0; c < widths.size() && c < hv->count(); ++c) {
+				if (widths[c] > 0)
+					hv->resizeSection(c, widths[c]);
+			}
+			lv->setColumnHidden(ANN_ID_COL, idHidden);
+		}
+		if (lv && !curSha.isEmpty()) {
+			int newRow = lv->row(curSha);
+			if (newRow >= 0 && curTopY >= 0 && lv->verticalScrollBar()) {
+				int rh = lv->sizeHintForRow(0);
+				if (rh > 0) {
+					int target = newRow - (curTopY / rh);
+					lv->verticalScrollBar()->setValue(qMax(0, target));
+				}
+			}
+		}
+		return;
+	}
+	if (sourceModel() != fh) {
+		setSourceModel(fh);
+		return;
+	}
+	invalidateFilter();
+}
+
+void ListViewProxy::onSearchFinished(const ShaSet& results, uint generation) {
+
+	if (!isParallelSearch || generation != searchGeneration)
+		return;
+
+	isParallelSearch = false;
+	hasSearchResults = true;
+	shaSet = results;
+
+	// The actual model swap and scan
+	ListView* lv = static_cast<ListView*>(parent());
+	FileHistory* fh = d->model();
+	SCRef cur = lv->sha(lv->currentIndex().row());
+
+	lv->setUpdatesEnabled(false);
+	resetProxyFilter(fh);
+	lv->setModel(this);
+	lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
+	lv->viewport()->update();
+	lv->setUpdatesEnabled(true);
+	UPDATE_DOMAIN(d);
+
+	clearWorker();
+
+	if (searchDirty) {
+		startSearchWorker(fh);
+		return;
+	}
+
+	QString msg = QString("Found %1 matches. Toggle filter/highlight "
+	                      "button to remove the filter").arg(shaSet.count());
+	QApplication::postEvent(d, new MessageEvent(msg));
+}
+
+bool ListViewProxy::isMatch(const Rev* r) const {
+
+	if (!r)
+		return false;
 
 	if (colNum == SHA_MAP_COL)
-		// in this case shaMap contains all good sha to search for
-		return shaSet.contains(sha);
+		return shaSet.contains(r->sha());
 
-	const Rev* r = git->revLookup(sha);
-	if (!r) {
-		dbp("ASSERT in ListViewFilter::isMatch, sha <%1> not found", sha);
-		return false;
-	}
 	QString target;
 	if (colNum == LOG_COL)
 		target = r->shortLog();
@@ -1304,21 +1517,25 @@ bool ListViewProxy::isMatch(SCRef sha) const {
 	else if (colNum == LOG_MSG_COL)
 		target = r->longLog();
 	else if (colNum == COMMIT_COL)
-		target = sha;
+		target = r->sha();
 
-	// wildcard search, case insensitive
+	if (!filterString.contains('*') && !filterString.contains('?') &&
+	    !filterString.contains('['))
+		return target.contains(filterString, Qt::CaseInsensitive);
+
 	return (target.contains(filter));
 }
 
 bool ListViewProxy::isMatch(int source_row) const {
 
 	FileHistory* fh = d->model();
-	if (fh->rowCount() <= source_row) // FIXME required to avoid an ASSERT in d->isMatch()
+	const Rev* r = fh->revAt(source_row);
+	if (!r)
 		return false;
 
 	bool extFilter = (colNum == -1);
-	return ((!extFilter && isMatch(fh->sha(source_row)))
-	      ||( extFilter && d->isMatch(fh->sha(source_row))));
+	return ((!extFilter && isMatch(r))
+	      ||( extFilter && d->isMatch(r->sha())));
 }
 
 bool ListViewProxy::isHighlighted(int row) const {
@@ -1330,6 +1547,12 @@ bool ListViewProxy::isHighlighted(int row) const {
 
 bool ListViewProxy::filterAcceptsRow(int source_row, const QModelIndex&) const {
 
+	if (isParallelSearch)
+		return false;
+
+	if (colNum == SHA_MAP_COL || hasSearchResults)
+		return (isHighLight || shaSet.contains(d->model()->sha(source_row)));
+
 	return (isHighLight || isMatch(source_row));
 }
 
@@ -1340,26 +1563,39 @@ int ListViewProxy::setFilter(bool isOn, bool h, SCRef fl, int cn, ShaSet* s) {
 #else
 	filter = QRegExp(fl, Qt::CaseInsensitive, QRegExp::Wildcard);
 #endif
+	filterString = fl;
 	colNum = cn;
-	if (s)
+	if (s && cn == SHA_MAP_COL)
 		shaSet = *s;
+	else
+		shaSet.clear();
 
-	// isHighlighted() is called also when filter is off,
-	// so reset 'isHighLight' flag in that case
 	isHighLight = h && isOn;
+	hasSearchResults = false;
+	cancelSearch();
 
 	ListView* lv = static_cast<ListView*>(parent());
 	FileHistory* fh = d->model();
 	SCRef cur = lv->sha(lv->currentIndex().row());
 
-	if (!isOn && sourceModel()){
+	if (!isOn) {
 		lv->setModel(fh);
 		setSourceModel(NULL);
-
-	} else if (isOn && !isHighLight) {
-		setSourceModel(fh); // trigger a rows scanning
-		lv->setModel(this);
+		lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
+		return 0;
 	}
-	lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
-	return (sourceModel() ? rowCount() : 0);
+
+	if (isHighLight || cn == SHA_MAP_COL || cn == -1) {
+		// Highlights don't hide rows, SHA_MAP_COL already has shaSet,
+		// and colNum == -1 (FileView) uses non-thread-safe Domain::isMatch()
+		resetProxyFilter(fh);
+		lv->setModel(this);
+		lv->setCurrentIndex(lv->model()->index(lv->row(cur), 0));
+		return rowCount();
+	}
+
+	// Start background search for text columns
+	startSearchWorker(fh);
+
+	return -1; // Async update pending; onSearchFinished() posts final count
 }
