@@ -5,6 +5,25 @@ GIT_EXEC_DIR = "$$(ProgramFiles)\\Git\\bin"
 # Under Windows uncomment following line to enable console messages
 #CONFIG += ENABLE_CONSOLE_MSG
 
+# Uncomment (or pass qmake CONFIG+=qgit_snapshot) to enable --snap / SIGUSR1/SIGUSR2 recording
+# Requires C++11 and Qt >= 5.7 (QOverload, PMF connects, lambdas).
+#CONFIG += qgit_snapshot
+qgit_snapshot {
+	SNAP_QT_OK = 0
+	greaterThan(QT_MAJOR_VERSION, 5): SNAP_QT_OK = 1
+	equals(QT_MAJOR_VERSION, 5) {
+		greaterThan(QT_MINOR_VERSION, 6): SNAP_QT_OK = 1
+	}
+	equals(SNAP_QT_OK, 1) {
+		CONFIG += c++11
+		DEFINES += QGIT_ENABLE_SNAPSHOT
+		HEADERS += ctrlsock.h
+		SOURCES += ctrlsock.cpp
+	} else {
+		warning("qgit_snapshot requires Qt >= 5.7; ignoring CONFIG+=qgit_snapshot")
+	}
+}
+
 # check for Qt >= 4.8.0
 CUR_QT = $$[QT_VERSION]
 

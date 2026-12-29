@@ -32,6 +32,37 @@
 #include "git.h"
 #include "help.h"
 #include "listview.h"
+#ifdef QGIT_ENABLE_SNAPSHOT
+#include <QCoreApplication>
+#include <QFileInfo>
+#include <cstdio>
+#ifndef Q_OS_WIN32
+#include <QFile>
+#include <QLabel>
+#include <QPointer>
+#include <QSharedPointer>
+#include <QSocketNotifier>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include "ctrlsock.h"
+static int s_sigusr1Fd[2] = { -1, -1 };
+static int s_snapWinCount = 0;
+static struct sigaction s_prevSigusr1;
+static struct sigaction s_prevSigusr2;
+static bool s_sigusr1Installed = false;
+static bool s_sigusr2Installed = false;
+static void handleSnapSignal(int sig) {
+	int savedErrno = errno;
+	char b = (sig == SIGUSR2) ? '2' : '1';
+	(void)::write(s_sigusr1Fd[0], &b, 1);
+	errno = savedErrno;
+}
+#endif
+#endif
 #include "mainimpl.h"
 #include "inputdialog.h"
 #include "patchview.h"
@@ -206,6 +237,327 @@ connect(tabWdg, SIGNAL(tabCloseRequested(int)), SLOT(tabBar_tabCloseRequested(in
 		else if (arg.startsWith("--view-file="))
 			startUpFile = arg.mid(12);
 	}
+
+#ifdef QGIT_ENABLE_SNAPSHOT
+	// handle --snap (and POSIX --snap-fps / --snap-audio / --snap-mux)
+	// Strictly CLI opt-in; never loaded from QSettings.
+	QString snapPath;
+#ifndef Q_OS_WIN32
+	int snapFps = 2;
+	bool snapAudio = false;
+	bool snapMux = false;
+#endif
+	for (int i = 0; i < arglist.size(); ++i) {
+		const QString& a = arglist.at(i);
+		if (a == "--")
+			break;
+		if (a == "--snap" && i + 1 < arglist.size()) {
+			snapPath = arglist.at(++i);
+		} else if (a.startsWith("--snap=")) {
+			snapPath = a.mid(7);
+#ifndef Q_OS_WIN32
+		} else if (a == "--snap-fps" && i + 1 < arglist.size()) {
+			bool ok = false;
+			int fps = arglist.at(++i).toInt(&ok);
+			if (ok)
+				snapFps = qBound(1, fps, 30);
+		} else if (a.startsWith("--snap-fps=")) {
+			bool ok = false;
+			int fps = a.mid(11).toInt(&ok);
+			if (ok)
+				snapFps = qBound(1, fps, 30);
+		} else if (a == "--snap-audio") {
+			snapAudio = true;
+		} else if (a == "--no-snap-audio") {
+			snapAudio = false;
+		} else if (a == "--snap-mux") {
+			snapMux = true;
+		} else if (a == "--no-snap-mux") {
+			snapMux = false;
+#endif
+		}
+	}
+	// Resolve --snap path:
+	// - omitted / ""              -> base /tmp/qgit-<pid> (auto-numbered)
+	// - directory (ends / or dir) -> base <dir>/qgit-<pid> (auto-numbered)
+	// - prefix (no .png)          -> base <prefix> (trailing '-' stripped, auto-numbered)
+	// - file.png                  -> exact file.png (+ auto-capture on load)
+	if (snapPath == "~")
+		snapPath = QDir::homePath();
+	else if (snapPath.startsWith("~/"))
+		snapPath = QDir::homePath() + snapPath.mid(1);
+	QString snapExactFile;
+#ifndef Q_OS_WIN32
+	QString snapBase;
+	if (snapPath.isEmpty()) {
+		snapBase = QString("/tmp/qgit-%1").arg(QCoreApplication::applicationPid());
+	} else if (snapPath.endsWith('/') || QFileInfo(snapPath).isDir()) {
+		QString dir = snapPath;
+		while (dir.size() > 1 && dir.endsWith('/'))
+			dir.chop(1);
+		snapBase = (dir == "/")
+		           ? QString("/qgit-%1").arg(QCoreApplication::applicationPid())
+		           : QString("%1/qgit-%2").arg(dir).arg(QCoreApplication::applicationPid());
+	} else if (snapPath.endsWith(".png", Qt::CaseInsensitive)) {
+		QString stem = snapPath.left(snapPath.size() - 4);
+		if (stem.isEmpty() || stem.endsWith('/')) {
+			fprintf(stderr, "qgit: warning: invalid --snap filename '%s'; using /tmp/qgit-%lld\n",
+			        snapPath.toLocal8Bit().constData(),
+			        static_cast<long long>(QCoreApplication::applicationPid()));
+			fflush(stderr);
+			snapBase = QString("/tmp/qgit-%1").arg(QCoreApplication::applicationPid());
+		} else {
+			snapExactFile = snapPath;
+			snapBase = stem;
+		}
+	} else {
+		snapBase = snapPath;
+		while (snapBase.endsWith('-'))
+			snapBase.chop(1);
+		if (snapBase.isEmpty() || snapBase.endsWith('/')) {
+			fprintf(stderr, "qgit: warning: invalid --snap prefix '%s'; using /tmp/qgit-%lld\n",
+			        snapPath.toLocal8Bit().constData(),
+			        static_cast<long long>(QCoreApplication::applicationPid()));
+			fflush(stderr);
+			snapBase = QString("/tmp/qgit-%1").arg(QCoreApplication::applicationPid());
+		}
+	}
+#else
+	if (!snapPath.isEmpty() && !snapPath.endsWith('/') && !QFileInfo(snapPath).isDir()) {
+		snapExactFile = snapPath.endsWith(".png", Qt::CaseInsensitive)
+		                ? snapPath
+		                : (snapPath + ".png");
+	}
+#endif
+	bool ownsSnap = false;
+#ifndef Q_OS_WIN32
+	++s_snapWinCount;
+	if (s_sigusr1Fd[0] < 0 &&
+	    ::socketpair(AF_UNIX, SOCK_STREAM, 0, s_sigusr1Fd) == 0) {
+		bool fdOk = true;
+		for (int i = 0; i < 2; ++i) {
+			int fl = ::fcntl(s_sigusr1Fd[i], F_GETFL, 0);
+			if (fl < 0 || ::fcntl(s_sigusr1Fd[i], F_SETFL, fl | O_NONBLOCK) < 0)
+				fdOk = false;
+			int fdfl = ::fcntl(s_sigusr1Fd[i], F_GETFD, 0);
+			if (fdfl < 0 || ::fcntl(s_sigusr1Fd[i], F_SETFD, fdfl | FD_CLOEXEC) < 0)
+				fdOk = false;
+		}
+		if (!fdOk) {
+			fprintf(stderr, "qgit: warning: failed to configure snapshot signal pipe\n");
+			fflush(stderr);
+			for (int i = 0; i < 2; ++i) {
+				::close(s_sigusr1Fd[i]);
+				s_sigusr1Fd[i] = -1;
+			}
+		} else {
+			ownsSnap = true;
+			struct sigaction sa;
+			memset(&sa, 0, sizeof(sa));
+			sa.sa_handler = handleSnapSignal;
+			sigemptyset(&sa.sa_mask);
+			sa.sa_flags = SA_RESTART;
+			if (::sigaction(SIGUSR1, &sa, &s_prevSigusr1) == 0)
+				s_sigusr1Installed = true;
+			else {
+				fprintf(stderr, "qgit: warning: failed to install SIGUSR1 handler\n");
+				fflush(stderr);
+			}
+			if (::sigaction(SIGUSR2, &sa, &s_prevSigusr2) == 0)
+				s_sigusr2Installed = true;
+			else {
+				fprintf(stderr, "qgit: warning: failed to install SIGUSR2 handler\n");
+				fflush(stderr);
+			}
+			QSocketNotifier* sn = new QSocketNotifier(s_sigusr1Fd[1], QSocketNotifier::Read, this);
+			sn->setObjectName("snapSockNotifier");
+			QObject::connect(sn, &QSocketNotifier::activated, this, &MainImpl::onSnapshotSignal);
+			this->setProperty("snapExactFile", snapExactFile);
+			this->setProperty("snapBase", snapBase);
+			this->setProperty("snapSeq", 0);
+			this->setProperty("snapFps", snapFps);
+			this->setProperty("snapAudio", snapAudio);
+			this->setProperty("snapMux", snapMux);
+			QLabel* recBadge = new QLabel(this);
+			recBadge->setObjectName("snapRecBadge");
+			recBadge->setStyleSheet(
+				"background:#c62828; color:white; font-weight:bold;"
+				"padding:1px 8px; border-radius:3px;");
+			recBadge->hide();
+			statusBar()->addPermanentWidget(recBadge);
+			QTimer* vidTimer = new QTimer(this);
+			vidTimer->setObjectName("snapVidTimer");
+			vidTimer->setInterval(1000 / snapFps);
+			QObject::connect(vidTimer, &QTimer::timeout, this, [this]() {
+				QString base = property("snapVidBase").toString();
+				int idx = property("snapVidFrame").toInt();
+				QString framePath = QString("%1-%2.png").arg(base).arg(idx, 4, 10, QLatin1Char('0'));
+				if (this->grab().save(framePath, "PNG")) {
+					setProperty("snapVidFrame", idx + 1);
+				} else {
+					fprintf(stderr, "qgit: failed to save frame %s\n",
+					        framePath.toLocal8Bit().constData());
+					fflush(stderr);
+				}
+			});
+			QPointer<QSocketNotifier> snGuard(sn);
+			QObject::connect(this, &QObject::destroyed, [snGuard]() {
+				if (snGuard) {
+					snGuard->setEnabled(false);
+					delete snGuard.data();
+				}
+			});
+		}
+	}
+	QByteArray ctrlEnv = qgetenv("QGIT_CTRL_SOCK");
+	if (ownsSnap && !ctrlEnv.isEmpty()) {
+		CtrlSocket* ctrl = new CtrlSocket(this);
+		ctrl->setObjectName("ctrlSocket");
+		ctrl->setHandler([this](const QString& cmd, const QString& arg, bool& keepDisabled) -> QByteArray {
+			ListView* lv = (rv && rv->tab()) ? rv->tab()->listViewLog : NULL;
+			if (cmd == "ping")
+				return "ok pong";
+			if (cmd == "state") {
+				if (!lv)
+					return "err no-listview";
+				QModelIndex cur = lv->currentIndex();
+				int curRow = cur.isValid() ? cur.row() : -1;
+				QString curSha = (curRow >= 0) ? lv->sha(curRow) : QString();
+				int totalRows = lv->model() ? lv->model()->rowCount() : 0;
+				return QString("{\"pid\":%1,\"rows\":%2,\"curRow\":%3,"
+				               "\"curSha\":\"%4\",\"filtered\":%5}")
+				       .arg(QCoreApplication::applicationPid())
+				       .arg(totalRows)
+				       .arg(curRow)
+				       .arg(CtrlSocket::jsonEscape(curSha))
+				       .arg(ActSearchAndFilter->isChecked() ? "true" : "false")
+				       .toUtf8();
+			}
+			if (cmd == "select") {
+				if (!lv || !lv->model() || arg.isEmpty())
+					return "err usage: select <sha>";
+				int targetRow = lv->row(arg);
+				if (targetRow < 0) {
+					int total = lv->model()->rowCount();
+					for (int r = 0; r < total; ++r) {
+						if (lv->sha(r).startsWith(arg, Qt::CaseInsensitive)) {
+							targetRow = r;
+							break;
+						}
+					}
+				}
+				if (targetRow < 0)
+					return "err not-found";
+				QModelIndex idx = lv->model()->index(targetRow, 0);
+				lv->clearSelection();
+				lv->setCurrentIndex(idx);
+				lv->scrollTo(idx, QAbstractItemView::PositionAtCenter);
+				return QString("ok %1 %2").arg(targetRow).arg(lv->sha(targetRow)).toUtf8();
+			}
+			if (cmd == "scroll") {
+				bool ok = false;
+				int targetRow = arg.toInt(&ok);
+				if (!lv || !ok || !lv->model() || targetRow < 0 || targetRow >= lv->model()->rowCount())
+					return "err usage: scroll <row>";
+				QModelIndex idx = lv->model()->index(targetRow, 0);
+				lv->clearSelection();
+				lv->setCurrentIndex(idx);
+				lv->scrollTo(idx, QAbstractItemView::PositionAtCenter);
+				return QString("ok %1 %2").arg(targetRow).arg(lv->sha(targetRow)).toUtf8();
+			}
+			if (cmd == "filter") {
+				if (!lv)
+					return "err no-listview";
+				if (ActSearchAndHighlight->isChecked())
+					ActSearchAndHighlight->setChecked(false);
+				if (arg.isEmpty()) {
+					if (ActSearchAndFilter->isChecked())
+						ActSearchAndFilter->setChecked(false);
+					lineEditFilter->setText(QString());
+				} else {
+					if (ActSearchAndFilter->isChecked())
+						ActSearchAndFilter->setChecked(false);
+					lineEditFilter->setText(arg);
+					ActSearchAndFilter->setChecked(true);
+				}
+				return "ok";
+			}
+			if (cmd == "snap") {
+				QString outPath = arg;
+				if (outPath == "~")
+					outPath = QDir::homePath();
+				else if (outPath.startsWith("~/"))
+					outPath = QDir::homePath() + outPath.mid(1);
+				if (outPath.isEmpty()) {
+					QString base = property("snapBase").toString();
+					if (base.isEmpty())
+						base = QString("/tmp/qgit-%1").arg(QCoreApplication::applicationPid());
+					int seq = property("snapSeq").toInt();
+					outPath = QString("%1-%2.png").arg(base).arg(seq, 4, 10, QLatin1Char('0'));
+					if (this->grab().save(outPath, "PNG")) {
+						setProperty("snapSeq", seq + 1);
+						return QString("ok %1").arg(outPath).toUtf8();
+					}
+					return QString("err save-failed %1").arg(outPath).toUtf8();
+				}
+				if (this->grab().save(outPath, "PNG"))
+					return QString("ok %1").arg(outPath).toUtf8();
+				return QString("err save-failed %1").arg(outPath).toUtf8();
+			}
+			if (cmd == "reload") {
+				refreshRepo(true);
+				return "ok";
+			}
+			if (cmd == "quit") {
+				keepDisabled = true;
+				QTimer::singleShot(0, this, SLOT(ActClose_activated()));
+				return "ok";
+			}
+			return "err unknown-cmd";
+		});
+		ctrl->start(ctrlEnv);
+	}
+	QObject::connect(this, &QObject::destroyed, []() {
+		if (s_snapWinCount > 0)
+			--s_snapWinCount;
+		if (s_snapWinCount == 0) {
+			if (s_sigusr1Installed) {
+				::sigaction(SIGUSR1, &s_prevSigusr1, NULL);
+				s_sigusr1Installed = false;
+			}
+			if (s_sigusr2Installed) {
+				::sigaction(SIGUSR2, &s_prevSigusr2, NULL);
+				s_sigusr2Installed = false;
+			}
+			for (int i = 0; i < 2; ++i) {
+				if (s_sigusr1Fd[i] >= 0) {
+					::close(s_sigusr1Fd[i]);
+					s_sigusr1Fd[i] = -1;
+				}
+			}
+		}
+	});
+#else
+	ownsSnap = !snapExactFile.isEmpty();
+#endif
+	if (ownsSnap && !snapExactFile.isEmpty()) {
+		QObject::connect(git, &Git::treeIndexed, this, [this, snapExactFile]() {
+			if (property("snapInitDone").toBool())
+				return;
+			setProperty("snapInitDone", true);
+			QTimer::singleShot(300, this, [this, snapExactFile]() {
+				if (this->grab().save(snapExactFile, "PNG")) {
+					fprintf(stderr, "qgit: saved snapshot to %s\n",
+					        snapExactFile.toLocal8Bit().constData());
+				} else {
+					fprintf(stderr, "qgit: failed to save snapshot to %s\n",
+					        snapExactFile.toLocal8Bit().constData());
+				}
+				fflush(stderr);
+			});
+		});
+	}
+#endif
 
 	// MainImpl c'tor is called before to enter event loop,
 	// but some stuff requires event loop to init properly
@@ -957,8 +1309,12 @@ void MainImpl::newRevsAdded(const FileHistory* fh, const QVector<ShaString>&) {
 	if (!git->isMainHistory(fh))
 		return;
 
-	if (ActSearchAndFilter->isChecked())
-		ActSearchAndFilter_toggled(true); // filter again on new arrived data
+	if (ActSearchAndFilter->isChecked()) {
+		if (rv && rv->tab()->listViewLog->isSearchRunning())
+			rv->tab()->listViewLog->markSearchDirty();
+		else
+			ActSearchAndFilter_toggled(true); // filter again on new arrived data
+	}
 
 	if (ActSearchAndHighlight->isChecked())
 		ActSearchAndHighlight_toggled(true); // filter again on new arrived data
@@ -1056,9 +1412,13 @@ void MainImpl::filterList(bool isOn, bool onlyHighlight) {
 		emit highlightPatch(isOn ? filter : "", isRegExp);
 
 	QString msg;
-	if (isOn && !onlyHighlight)
-		msg = QString("Found %1 matches. Toggle filter/highlight "
-		              "button to remove the filter").arg(matchedCnt);
+	if (isOn && !onlyHighlight) {
+		if (matchedCnt < 0)
+			msg = "Searching...";
+		else
+			msg = QString("Found %1 matches. Toggle filter/highlight "
+			              "button to remove the filter").arg(matchedCnt);
+	}
 	QApplication::postEvent(rv, new MessageEvent(msg)); // deferred message, after update
 }
 
@@ -2418,6 +2778,45 @@ void MainImpl::closeEvent(QCloseEvent* ce) {
 
 	saveCurrentGeometry();
 
+#if defined(QGIT_ENABLE_SNAPSHOT) && !defined(Q_OS_WIN32)
+	if (QSocketNotifier* sn = findChild<QSocketNotifier*>("snapSockNotifier"))
+		sn->setEnabled(false);
+	if (CtrlSocket* ctrl = findChild<CtrlSocket*>("ctrlSocket"))
+		ctrl->setEnabled(false);
+	if (QTimer* vidTimer = findChild<QTimer*>("snapVidTimer")) {
+		if (vidTimer->isActive()) {
+			vidTimer->stop();
+			setProperty("snapAudioActive", false);
+			if (QLabel* rb = findChild<QLabel*>("snapRecBadge"))
+				rb->hide();
+			if (property("snapHasOrigTitle").toBool()) {
+				setWindowTitle(property("snapOrigTitle").toString());
+				setProperty("snapHasOrigTitle", false);
+			}
+		}
+	}
+	if (QProcess* aud = findChild<QProcess*>("snapAudioProc")) {
+		if (aud->state() != QProcess::NotRunning) {
+			aud->terminate();
+			if (!aud->waitForFinished(2000)) {
+				aud->kill();
+				aud->waitForFinished(1000);
+			}
+		}
+	}
+	if (QProcess* ff = findChild<QProcess*>("snapMuxProc")) {
+		if (ff->state() != QProcess::NotRunning) {
+			if (!ff->waitForFinished(5000)) {
+				ff->terminate();
+				if (!ff->waitForFinished(1000)) {
+					ff->kill();
+					ff->waitForFinished(500);
+				}
+			}
+		}
+	}
+#endif
+
 	// lastWindowClosed() signal is emitted by close(), after sending
 	// closeEvent(), so we need to close _here_ all secondary windows before
 	// the close() method checks for lastWindowClosed flag to avoid missing
@@ -2439,12 +2838,17 @@ void MainImpl::closeEvent(QCloseEvent* ce) {
 		// if not all processes have been deleted, there is
 		// still some run() call not returned somewhere, it is
 		// not safe to delete run() callers objects now
+#if defined(QGIT_ENABLE_SNAPSHOT) && !defined(Q_OS_WIN32)
+		if (QSocketNotifier* sn = findChild<QSocketNotifier*>("snapSockNotifier"))
+			sn->setEnabled(true);
+#endif
 		QTimer::singleShot(100, this, SLOT(ActClose_activated()));
 		ce->ignore();
 		return;
 	}
 	emit closeAllTabs();
 	delete rv;
+	rv = NULL;
 	QWidget::closeEvent(ce);
 }
 
@@ -2524,3 +2928,216 @@ bool MainImpl::confirmGitOperation(const QString& title, const QString& text, QM
 
 	return msgBox.exec() == QMessageBox::Yes;
 }
+
+#ifdef QGIT_ENABLE_SNAPSHOT
+void MainImpl::onSnapshotSignal() {
+#ifndef Q_OS_WIN32
+	char buf[64];
+	QByteArray events;
+	ssize_t n;
+	while ((n = ::read(s_sigusr1Fd[1], buf, sizeof(buf))) > 0)
+		events.append(buf, static_cast<int>(n));
+	if (events.isEmpty())
+		return;
+	QString liveSnapPath = property("snapExactFile").toString();
+	QString snapBase = property("snapBase").toString();
+	if (snapBase.isEmpty())
+		snapBase = QString("/tmp/qgit-%1").arg(QCoreApplication::applicationPid());
+	QTimer* vidTimer = findChild<QTimer*>("snapVidTimer");
+	int fps = qBound(1, property("snapFps").toInt(), 30);
+	bool wantAudio = property("snapAudio").toBool();
+	bool wantMux = property("snapMux").toBool();
+	for (int ei = 0; ei < events.size(); ++ei) {
+		const bool isUsr2 = (events.at(ei) == '2');
+		const bool isActive = (vidTimer && vidTimer->isActive());
+		if (isUsr2 && vidTimer && !isActive) {
+			if (QProcess* ffPrev = findChild<QProcess*>("snapMuxProc")) {
+				if (ffPrev->state() != QProcess::NotRunning) {
+					fprintf(stderr, "qgit: warning: previous ffmpeg mux still running; ignoring SIGUSR2\n");
+					fflush(stderr);
+					continue;
+				}
+			}
+			QString base = snapBase + "-rec";
+			int prevCount = property("snapPrevFrameCount").toInt();
+			for (int i = 0; i < prevCount; ++i)
+				QFile::remove(QString("%1-%2.png").arg(base).arg(i, 4, 10, QLatin1Char('0')));
+			setProperty("snapPrevFrameCount", 0);
+			setProperty("snapVidBase", base);
+			setProperty("snapVidFrame", 0);
+			vidTimer->setInterval(1000 / fps);
+			bool audioStarted = false;
+			if (wantAudio) {
+				QProcess* aud = findChild<QProcess*>("snapAudioProc");
+				if (!aud) {
+					aud = new QProcess(this);
+					aud->setObjectName("snapAudioProc");
+					aud->setStandardOutputFile(QProcess::nullDevice());
+					aud->setStandardErrorFile(QProcess::nullDevice());
+				}
+				QString wavPath = base + ".wav";
+				aud->start("pw-record", QStringList() << "--" << wavPath);
+				audioStarted = aud->waitForStarted(1000);
+				if (!audioStarted) {
+					fprintf(stderr, "qgit: warning: failed to start pw-record\n");
+					fflush(stderr);
+				}
+			}
+			setProperty("snapAudioActive", audioStarted);
+			if (QLabel* rb = findChild<QLabel*>("snapRecBadge")) {
+				rb->setText(audioStarted ? QString::fromUtf8("\xe2\x97\x8f REC + MIC")
+				                         : QString::fromUtf8("\xe2\x97\x8f REC"));
+				rb->show();
+			}
+			setProperty("snapOrigTitle", windowTitle());
+			setProperty("snapHasOrigTitle", true);
+			setWindowTitle("[REC] " + windowTitle());
+			fprintf(stderr, "qgit: recording %d fps%s frames to %s-%%04d.png (SIGUSR1 or SIGUSR2 to stop)\n",
+			        fps, audioStarted ? " + audio" : "", base.toLocal8Bit().constData());
+			fflush(stderr);
+			QString frame0 = QString("%1-0000.png").arg(base);
+			if (this->grab().save(frame0, "PNG")) {
+				setProperty("snapVidFrame", 1);
+			} else {
+				fprintf(stderr, "qgit: failed to save frame %s\n",
+				        frame0.toLocal8Bit().constData());
+				fflush(stderr);
+			}
+			vidTimer->start();
+			continue;
+		}
+		if (isActive) {
+			vidTimer->stop();
+			QString base = property("snapVidBase").toString();
+			int count = property("snapVidFrame").toInt();
+			setProperty("snapPrevFrameCount", count);
+			bool hadAudio = property("snapAudioActive").toBool();
+			setProperty("snapAudioActive", false);
+			if (QLabel* rb = findChild<QLabel*>("snapRecBadge"))
+				rb->hide();
+			if (property("snapHasOrigTitle").toBool()) {
+				setWindowTitle(property("snapOrigTitle").toString());
+				setProperty("snapHasOrigTitle", false);
+			}
+			QString wavPath = base + ".wav";
+			if (hadAudio) {
+				QProcess* aud = findChild<QProcess*>("snapAudioProc");
+				if (aud && aud->state() != QProcess::NotRunning) {
+					aud->terminate();
+					if (!aud->waitForFinished(2000)) {
+						aud->kill();
+						aud->waitForFinished(1000);
+					}
+				}
+				hadAudio = QFile::exists(wavPath) && QFileInfo(wavPath).size() > 44;
+			}
+			if (count <= 0) {
+				if (QFile::exists(wavPath))
+					QFile::remove(wavPath);
+				fprintf(stderr, "qgit: stopped recording (0 frames captured)\n");
+				fflush(stderr);
+				continue;
+			}
+			QString mp4Path = base + ".mp4";
+			if (wantMux) {
+				QString vCodec;
+				QProcess probe;
+				probe.setProcessChannelMode(QProcess::MergedChannels);
+				probe.start("ffmpeg", QStringList() << "-hide_banner" << "-encoders");
+				if (probe.waitForFinished(5000) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
+					QByteArray enc = probe.readAll();
+					if (enc.contains(" libx264 "))
+						vCodec = "libx264";
+					else if (enc.contains(" libopenh264 "))
+						vCodec = "libopenh264";
+					else if (enc.contains(" mpeg4 "))
+						vCodec = "mpeg4";
+				} else {
+					fprintf(stderr, "qgit: warning: ffmpeg encoder probe failed (exit=%d, err=%d)\n",
+					        probe.exitCode(), static_cast<int>(probe.error()));
+					fflush(stderr);
+				}
+				if (vCodec.isEmpty())
+					vCodec = "libopenh264";
+				QStringList ffArgs;
+				ffArgs << "-y" << "-framerate" << QString::number(fps)
+				       << "-i" << (base + "-%04d.png");
+				if (hadAudio)
+					ffArgs << "-i" << wavPath;
+				ffArgs << "-vf" << "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+				       << "-c:v" << vCodec << "-pix_fmt" << "yuv420p";
+				if (hadAudio)
+					ffArgs << "-c:a" << "aac" << "-shortest";
+				ffArgs << mp4Path;
+				QProcess* ff = new QProcess(this);
+				ff->setObjectName("snapMuxProc");
+				ff->setStandardOutputFile(QProcess::nullDevice());
+				QSharedPointer<QByteArray> errTail(new QByteArray());
+				QObject::connect(ff, &QProcess::readyReadStandardError, this, [ff, errTail]() {
+					errTail->append(ff->readAllStandardError());
+					if (errTail->size() > 4096)
+						*errTail = errTail->right(4096);
+				});
+				QObject::connect(ff, &QProcess::errorOccurred, this, [ff, base](QProcess::ProcessError err) {
+					if (err == QProcess::FailedToStart) {
+						fprintf(stderr, "qgit: failed to start ffmpeg; kept frames under %s-*.png\n",
+						        base.toLocal8Bit().constData());
+						fflush(stderr);
+						ff->deleteLater();
+					}
+				});
+				QObject::connect(ff, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+				                 this, [this, ff, base, count, hadAudio, wavPath, mp4Path, errTail](int exitCode, QProcess::ExitStatus status) {
+					if (status == QProcess::NormalExit && exitCode == 0) {
+						for (int i = 0; i < count; ++i)
+							QFile::remove(QString("%1-%2.png").arg(base).arg(i, 4, 10, QLatin1Char('0')));
+						if (hadAudio)
+							QFile::remove(wavPath);
+						setProperty("snapPrevFrameCount", 0);
+						fprintf(stderr, "qgit: saved movie to %s (%d frames%s)\n",
+						        mp4Path.toLocal8Bit().constData(), count,
+						        hadAudio ? " + audio" : "");
+					} else {
+						fprintf(stderr, "qgit: ffmpeg failed (code %d); kept frames under %s-*.png\n%s\n",
+						        exitCode, base.toLocal8Bit().constData(), errTail->constData());
+					}
+					fflush(stderr);
+					ff->deleteLater();
+				});
+				ff->start("ffmpeg", ffArgs);
+				fprintf(stderr, "qgit: muxing %d frames%s into %s (%s)...\n",
+				        count, hadAudio ? " + audio" : "", mp4Path.toLocal8Bit().constData(),
+				        vCodec.toLocal8Bit().constData());
+				fflush(stderr);
+			} else {
+				fprintf(stderr,
+				        "qgit: stopped recording (%d frames%s). Stitch with:\n"
+				        "  ffmpeg -framerate %d -i '%s-%%04d.png'%s -vf \"pad=ceil(iw/2)*2:ceil(ih/2)*2\" -c:v libopenh264 -pix_fmt yuv420p%s '%s'\n",
+				        count, hadAudio ? " + audio" : "", fps,
+				        base.toLocal8Bit().constData(),
+				        hadAudio ? QString(" -i '%1'").arg(wavPath).toLocal8Bit().constData() : "",
+				        hadAudio ? " -c:a aac -shortest" : "",
+				        mp4Path.toLocal8Bit().constData());
+				fflush(stderr);
+			}
+			continue;
+		}
+		// Idle SIGUSR1: save still PNG.
+		QString outPath = liveSnapPath;
+		if (outPath.isEmpty()) {
+			int seq = property("snapSeq").toInt();
+			setProperty("snapSeq", seq + 1);
+			outPath = QString("%1-%2.png").arg(snapBase).arg(seq, 4, 10, QLatin1Char('0'));
+		}
+		if (this->grab().save(outPath, "PNG")) {
+			fprintf(stderr, "qgit: saved snapshot to %s\n",
+			        outPath.toLocal8Bit().constData());
+		} else {
+			fprintf(stderr, "qgit: failed to save snapshot to %s\n",
+			        outPath.toLocal8Bit().constData());
+		}
+		fflush(stderr);
+	}
+#endif
+}
+#endif

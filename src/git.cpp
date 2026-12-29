@@ -6,6 +6,8 @@
 	Copyright: See COPYING file that comes with this distribution
 
 */
+#include <QElapsedTimer>
+#include <cstdio>
 #include <QApplication>
 #include <QDateTime>
 #include <QDir>
@@ -1752,16 +1754,34 @@ const QStringList Git::getArgs(bool* quit, bool repoChanged) {
 
         if (startup) {
                 bool ignoreNext = false;
+#ifdef QGIT_ENABLE_SNAPSHOT
+                bool afterDashDash = false;
+#endif
                 foreach (QString arg, arglist) {
                         // ignore --view-file=* and --view-file * QGit arguments
                         if (ignoreNext) {
                                 ignoreNext = false;
                                 continue;
+#ifdef QGIT_ENABLE_SNAPSHOT
+                        } else if (arg == "--") {
+                                afterDashDash = true;
+#endif
                         } else if (arg.startsWith("--view-file="))
                                 continue;
                         else if (arg == "--view-file") {
                                 ignoreNext = true;
                                 continue;
+#ifdef QGIT_ENABLE_SNAPSHOT
+                        } else if (!afterDashDash && (
+                                   arg.startsWith("--snap=") ||
+                                   arg.startsWith("--snap-fps=") ||
+                                   arg == "--snap-audio" || arg == "--no-snap-audio" ||
+                                   arg == "--snap-mux" || arg == "--no-snap-mux")) {
+                                continue;
+                        } else if (!afterDashDash && (arg == "--snap" || arg == "--snap-fps")) {
+                                ignoreNext = true;
+                                continue;
+#endif
                         }
 
                         // in arguments with spaces double quotes
@@ -2631,9 +2651,28 @@ void Git::loadFileCache() {
         }
 }
 
+static bool slowTraceEnabled() {
+
+        static int cached = -1;
+        if (cached < 0) {
+                QByteArray env = qgetenv("QGIT_SLOW_EVENT_MS");
+                bool ok = false;
+                cached = (!env.isEmpty() && env.toLongLong(&ok) > 0 && ok) ? 1 : 0;
+        }
+        return cached == 1;
+}
+
 void Git::loadFileNames() {
 
+        bool doTrace = slowTraceEnabled();
+        QElapsedTimer tTotal, tStep;
+        if (doTrace) {
+                tTotal.start();
+                tStep.start();
+        }
         indexTree(); // we are sure data loading is finished at this point
+        qint64 idxMs = doTrace ? tStep.restart() : 0;
+        emit treeIndexed();
 
         int revCnt = 0;
         QString diffTreeBuf;
@@ -2646,6 +2685,15 @@ void Git::loadFileNames() {
                                 revCnt++;
                         }
                 }
+        }
+        if (doTrace) {
+                qint64 prepMs = tStep.elapsed();
+                fprintf(stderr, "qgit: trace loadFileNames: total=%lld ms (indexTree=%lld ms, diffTreePrep=%lld ms, %d/%d revs)\n",
+                        static_cast<long long>(tTotal.elapsed()),
+                        static_cast<long long>(idxMs),
+                        static_cast<long long>(prepMs),
+                        revCnt, revData->revOrder.count());
+                fflush(stderr);
         }
         if (!diffTreeBuf.isEmpty()) {
                 filesLoadingPending = filesLoadingCurSha = "";
@@ -3052,13 +3100,45 @@ void Git::mergeBranches(Rev* p, const Rev* r) {
         if (p->descBrnMaster == r_descBrnMaster || r_descBrnMaster == -1)
                 return;
 
-        // we want all the descendant branches, so just avoid duplicates
+        // descBranches vectors stay sorted by orderIdx because indexTree() walks
+        // i = 0..cnt-1 monotonically. Fast-check subset in O(|src1|+|src2|) first.
         const QVector<int>& src1 = revLookup(revData->revOrder[p->descBrnMaster])->descBranches;
         const QVector<int>& src2 = revLookup(revData->revOrder[r_descBrnMaster])->descBranches;
-        QVector<int> dst(src1);
-        for (int i = 0; i < src2.count(); i++)
-                if (std::find(src1.constBegin(), src1.constEnd(), src2[i]) == src1.constEnd())
-                        dst.append(src2[i]);
+        const int n1 = src1.count();
+        const int n2 = src2.count();
+        int i1 = 0, i2 = 0;
+        while (i1 < n1 && i2 < n2) {
+                if (src1[i1] < src2[i2]) {
+                        ++i1;
+                } else if (src1[i1] == src2[i2]) {
+                        ++i1;
+                        ++i2;
+                } else {
+                        break; // src2[i2] is missing from src1
+                }
+        }
+        if (i2 == n2)
+                return;
+
+        QVector<int> dst;
+        dst.reserve(n1 + (n2 - i2));
+        i1 = 0;
+        i2 = 0;
+        while (i1 < n1 && i2 < n2) {
+                if (src1[i1] < src2[i2]) {
+                        dst.append(src1[i1++]);
+                } else if (src2[i2] < src1[i1]) {
+                        dst.append(src2[i2++]);
+                } else {
+                        dst.append(src1[i1]);
+                        ++i1;
+                        ++i2;
+                }
+        }
+        while (i1 < n1)
+                dst.append(src1[i1++]);
+        while (i2 < n2)
+                dst.append(src2[i2++]);
 
         p->descBranches = dst;
         p->descBrnMaster = p->orderIdx;
@@ -3083,7 +3163,9 @@ void Git::mergeNearTags(bool down, Rev* p, const Rev* r, const QHash<QPair<uint,
         const ShaString& sha2 = down ? ro[r_descRefsMaster] : ro[r_ancRefsMaster];
         const QVector<int>& src1 = down ? revLookup(sha1)->descRefs : revLookup(sha1)->ancRefs;
         const QVector<int>& src2 = down ? revLookup(sha2)->descRefs : revLookup(sha2)->ancRefs;
-        QVector<int> dst(src1);
+        QVector<int> dst;
+        bool dstCopied = false;
+        int removed = 0;
 
         for (int s2 = 0; s2 < src2.count(); s2++) {
 
@@ -3095,27 +3177,48 @@ void Git::mergeNearTags(bool down, Rev* p, const Rev* r, const QHash<QPair<uint,
                                 break;
                         }
                         QPair<uint, uint> key = qMakePair((uint)src2[s2], (uint)src1[s1]);
+                        QHash<QPair<uint, uint>, bool>::const_iterator it = dm.constFind(key);
 
-                        if (!dm.contains(key)) { // could be empty if all tags are independent
+                        if (it == dm.constEnd()) { // could be empty if all tags are independent
                                 add = true; // could be an independent path
                                 continue;
                         }
-                        add = (down && dm[key]) || (!down && !dm[key]);
-                        if (add)
-                                dst[s1] = -1; // mark for removing
-                        else
+                        add = (down && it.value()) || (!down && !it.value());
+                        if (add) {
+                                if (!dstCopied) {
+                                        dst = src1;
+                                        dstCopied = true;
+                                }
+                                if (dst[s1] != -1) {
+                                        dst[s1] = -1; // mark for removing
+                                        ++removed;
+                                }
+                        } else
                                 break;
                 }
-                if (add)
+                if (add) {
+                        if (!dstCopied) {
+                                dst = src1;
+                                dstCopied = true;
+                        }
                         dst.append(src2[s2]);
+                }
         }
+        if (!dstCopied)
+                return; // src2 changed nothing; keep existing nearRefsMaster sharing
+
         QVector<int>& nearRefs = (down ? p->descRefs : p->ancRefs);
         int& nearRefsMaster = (down ? p->descRefsMaster : p->ancRefsMaster);
 
-        nearRefs.clear();
-        for (int s2 = 0; s2 < dst.count(); s2++)
-                if (dst[s2] != -1)
-                        nearRefs.append(dst[s2]);
+        if (removed == 0) {
+                nearRefs = dst;
+        } else {
+                nearRefs.clear();
+                nearRefs.reserve(dst.count() - removed);
+                for (int s2 = 0; s2 < dst.count(); s2++)
+                        if (dst[s2] != -1)
+                                nearRefs.append(dst[s2]);
+        }
 
         nearRefsMaster = p->orderIdx;
 }
@@ -3125,6 +3228,13 @@ void Git::indexTree() {
         const ShaVect& ro = revData->revOrder;
         if (ro.count() == 0)
                 return;
+
+        bool doTrace = slowTraceEnabled();
+        QElapsedTimer tTotal, tPart;
+        qint64 mergeBrNs = 0, mergeTagDownNs = 0, mergeTagUpNs = 0, descMapNs = 0;
+        int mergeBrCnt = 0, mergeTagDownCnt = 0, mergeTagUpCnt = 0;
+        if (doTrace)
+                tTotal.start();
 
         // we keep the pairs(x, y). Value is true if x is
         // ancestor of y or false if y is ancestor of x
@@ -3150,7 +3260,9 @@ void Git::indexTree() {
                         rr->descBranches.append(i);
                 }
                 if (isT) {
+                        if (doTrace) tPart.start();
                         updateDescMap(r, i, descMap, descVect);
+                        if (doTrace) descMapNs += tPart.nsecsElapsed();
                         Rev* rr = const_cast<Rev*>(r);
                         rr->descRefs.clear();
                         rr->descRefs.append(i);
@@ -3163,13 +3275,19 @@ void Git::indexTree() {
 
                                 if (p->descBrnMaster == -1)
                                         p->descBrnMaster = isB ? r->orderIdx : r->descBrnMaster;
-                                else
+                                else {
+                                        if (doTrace) tPart.start();
                                         mergeBranches(p, r);
+                                        if (doTrace) { mergeBrNs += tPart.nsecsElapsed(); ++mergeBrCnt; }
+                                }
 
                                 if (p->descRefsMaster == -1)
                                         p->descRefsMaster = isT ? r->orderIdx : r->descRefsMaster;
-                                else
+                                else {
+                                        if (doTrace) tPart.start();
                                         mergeNearTags(optGoDown, p, r, descMap);
+                                        if (doTrace) { mergeTagDownNs += tPart.nsecsElapsed(); ++mergeTagDownCnt; }
+                                }
                         }
                 }
         }
@@ -3190,10 +3308,25 @@ void Git::indexTree() {
                         if (c) {
                                 if (c->ancRefsMaster == -1)
                                         c->ancRefsMaster = isTag ? r->orderIdx:r->ancRefsMaster;
-                                else
+                                else {
+                                        if (doTrace) tPart.start();
                                         mergeNearTags(!optGoDown, c, r, descMap);
+                                        if (doTrace) { mergeTagUpNs += tPart.nsecsElapsed(); ++mergeTagUpCnt; }
+                                }
                         }
                 }
+        }
+        if (doTrace) {
+                fprintf(stderr,
+                        "qgit: trace indexTree: %lld ms (%d revs) | "
+                        "mergeBranches=%lld ms (%d) | mergeNearTagsDown=%lld ms (%d) | "
+                        "mergeNearTagsUp=%lld ms (%d) | updateDescMap=%lld ms\n",
+                        static_cast<long long>(tTotal.elapsed()), ro.count(),
+                        static_cast<long long>(mergeBrNs / 1000000), mergeBrCnt,
+                        static_cast<long long>(mergeTagDownNs / 1000000), mergeTagDownCnt,
+                        static_cast<long long>(mergeTagUpNs / 1000000), mergeTagUpCnt,
+                        static_cast<long long>(descMapNs / 1000000));
+                fflush(stderr);
         }
 }
 

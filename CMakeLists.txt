@@ -150,7 +150,17 @@ set(RESOURCE_FILES
 # in result SAMPLE_RC_SRCS variable will contain paths to files produced by rcc
 qt_add_resources(RC_SRCS ${RESOURCE_FILES})
 
+option(QGIT_ENABLE_SNAPSHOT "Enable --snap and SIGUSR1/SIGUSR2 recording" OFF)
+
 add_executable(qgit ${CPP_SOURCES} ${CPP_HEADERS} ${UIS_HDRS} ${RC_SRCS})
+if(QGIT_ENABLE_SNAPSHOT)
+    if(QT_VERSION VERSION_LESS 5.7.0)
+        message(FATAL_ERROR "QGIT_ENABLE_SNAPSHOT requires Qt >= 5.7")
+    endif()
+    target_sources(qgit PRIVATE src/ctrlsock.h src/ctrlsock.cpp)
+    target_compile_features(qgit PRIVATE cxx_std_11)
+    target_compile_definitions(qgit PRIVATE QGIT_ENABLE_SNAPSHOT)
+endif()
 target_link_libraries(qgit ${QT_LIBRARIES})
 
 install(TARGETS qgit DESTINATION bin)
