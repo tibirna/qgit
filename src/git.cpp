@@ -1754,16 +1754,34 @@ const QStringList Git::getArgs(bool* quit, bool repoChanged) {
 
         if (startup) {
                 bool ignoreNext = false;
+#ifdef QGIT_ENABLE_SNAPSHOT
+                bool afterDashDash = false;
+#endif
                 foreach (QString arg, arglist) {
                         // ignore --view-file=* and --view-file * QGit arguments
                         if (ignoreNext) {
                                 ignoreNext = false;
                                 continue;
+#ifdef QGIT_ENABLE_SNAPSHOT
+                        } else if (arg == "--") {
+                                afterDashDash = true;
+#endif
                         } else if (arg.startsWith("--view-file="))
                                 continue;
                         else if (arg == "--view-file") {
                                 ignoreNext = true;
                                 continue;
+#ifdef QGIT_ENABLE_SNAPSHOT
+                        } else if (!afterDashDash && (
+                                   arg.startsWith("--snap=") ||
+                                   arg.startsWith("--snap-fps=") ||
+                                   arg == "--snap-audio" || arg == "--no-snap-audio" ||
+                                   arg == "--snap-mux" || arg == "--no-snap-mux")) {
+                                continue;
+                        } else if (!afterDashDash && (arg == "--snap" || arg == "--snap-fps")) {
+                                ignoreNext = true;
+                                continue;
+#endif
                         }
 
                         // in arguments with spaces double quotes

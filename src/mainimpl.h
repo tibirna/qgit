@@ -141,6 +141,9 @@ protected slots:
 	void ActAbout_activated();
 	void ActHelp_activated();
 	void ActMarkDiffToSha_activated();
+#ifdef QGIT_ENABLE_SNAPSHOT
+	void onSnapshotSignal();
+#endif
 	void closeEvent(QCloseEvent* ce);
 
 private:

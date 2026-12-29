@@ -219,7 +219,18 @@ int main(int argc, char* argv[]) {
 	QCoreApplication::setApplicationVersion(PACKAGE_VERSION);
 	parser.addHelpOption();
 	parser.addVersionOption();
-	parser.setApplicationDescription("QGit, a Git GUI viewer");
+	parser.setApplicationDescription(
+		"QGit, a Git GUI viewer"
+#ifdef QGIT_ENABLE_SNAPSHOT
+		"\n\nSnapshot / recording options (POSIX, opt-in build):\n"
+		"  --snap[=]<spec>                   Output spec (~ expanded): dir/, prefix, or file.png\n"
+		"                                    (omitted/\"\" -> /tmp/qgit-<pid>; *.png auto-captures on load;\n"
+		"                                    SIGUSR1=png or stop rec, SIGUSR2=rec toggle to <base>-rec-*)\n"
+		"  --snap-fps[=]<N>                  Recording frame rate for SIGUSR2 (1..30, default 2)\n"
+		"  --snap-audio / --no-snap-audio    Record mic via pw-record during SIGUSR2 capture\n"
+		"  --snap-mux / --no-snap-mux        Auto-mux frames (+ audio) into .mp4 via ffmpeg"
+#endif
+	);
 	parser.addPositionalArgument("git-log-args",
 		"Arguments forwarded to \"git log\"; for example:\n"
 		"   qgit --no-merges\n"
