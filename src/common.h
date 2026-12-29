@@ -9,9 +9,11 @@
 
 #include <QColor>
 #include <QEvent>
+#include <QAtomicInt>
 #include <QFont>
 #include <QHash>
 #include <QLatin1String>
+#include <QMutex>
 #include <QSet>
 #include <QVariant>
 #include <QVector>
@@ -62,6 +64,7 @@ typedef QVector<ShaString>          ShaVect;
 typedef QSet<QString>               ShaSet;
 
 uint qHash(const ShaString&); // optimized custom hash for sha strings
+Q_DECLARE_METATYPE(ShaSet)
 
 namespace QGit {
 
@@ -304,6 +307,12 @@ public:
 	}
 };
 
+#if QT_VERSION >= 0x060000
+class QRegularExpression;
+#else
+class QRegExp;
+#endif
+
 class Rev {
 	// prevent implicit C++ compiler defaults
 	Rev();
@@ -313,7 +322,12 @@ public:
 	Rev(const QByteArray& b, uint s, int idx, int* next, bool withDiff)
 	    : orderIdx(idx), ba(b), start(s) {
 
-		indexed = isDiffCache = isApplied = isUnApplied = false;
+#if QT_VERSION >= 0x050000
+		indexed.storeRelease(0);
+#else
+		indexed.testAndSetOrdered(1, 0);
+#endif
+		isDiffCache = isApplied = isUnApplied = false;
 		descRefsMaster = ancRefsMaster = descBrnMaster = -1;
 		*next = indexData(true, withDiff);
 	}
@@ -324,11 +338,26 @@ public:
 	const ShaString sha() const { return ShaString(ba.constData() + shaStart); }
 	const QString shortHash(int len) const { return midSha(shaStart, len); }
 	const QString committer() const { setup(); return mid(comStart, autStart - comStart - 1); }
-	const QString author() const { setup(); return mid(autStart, autDateStart - autStart - 1); }
+	const QString author() const {
+		setup();
+		if (aut.isNull())
+			aut = mid(autStart, autDateStart - autStart - 1);
+		return aut;
+	}
 	const QString authorDate() const { setup(); return mid(autDateStart, 10); }
-	const QString shortLog() const { setup(); return mid(sLogStart, sLogLen); }
+	const QString shortLog() const {
+		setup();
+		if (sLog.isNull())
+			sLog = mid(sLogStart, sLogLen);
+		return sLog;
+	}
 	const QString longLog() const { setup(); return mid(lLogStart, lLogLen); }
 	const QString diff() const { setup(); return mid(diffStart, diffLen); }
+#if QT_VERSION >= 0x060000
+	bool contains(const QString& text, int col, const QRegularExpression* re = NULL) const;
+#else
+	bool contains(const QString& text, int col, const QRegExp* re = NULL) const;
+#endif
 
         QVector<int> lanes, children;
 	QVector<int> descRefs;     // list of descendant refs index, normally tags
@@ -339,7 +368,7 @@ public:
 	int descBrnMaster;  // by corresponding index xxxMaster
 	int orderIdx;
 private:
-	inline void setup() const { if (!indexed) indexData(false, false); }
+	void setup() const;
 	int indexData(bool quick, bool withDiff) const;
 	const QString mid(int start, int len) const;
 	const QString midSha(int start, int len) const;
@@ -348,7 +377,8 @@ private:
 	const int start;
 	mutable int parentsCnt, shaStart, comStart, autStart, autDateStart;
 	mutable int sLogStart, sLogLen, lLogStart, lLogLen, diffStart, diffLen;
-	mutable bool indexed;
+	mutable QAtomicInt indexed;
+	mutable QString sLog, aut; // UI thread only; contains() bypasses these
 public:
 	bool isDiffCache, isApplied, isUnApplied; // put here to optimize padding
 };
