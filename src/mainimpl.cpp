@@ -48,6 +48,7 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include "ctrlsock.h"
 static int s_sigusr1Fd[2] = { -1, -1 };
 static int s_snapWinCount = 0;
 static struct sigaction s_prevSigusr1;
@@ -407,6 +408,114 @@ connect(tabWdg, SIGNAL(tabCloseRequested(int)), SLOT(tabBar_tabCloseRequested(in
 				}
 			});
 		}
+	}
+	QByteArray ctrlEnv = qgetenv("QGIT_CTRL_SOCK");
+	if (ownsSnap && !ctrlEnv.isEmpty()) {
+		CtrlSocket* ctrl = new CtrlSocket(this);
+		ctrl->setObjectName("ctrlSocket");
+		ctrl->setHandler([this](const QString& cmd, const QString& arg, bool& keepDisabled) -> QByteArray {
+			ListView* lv = (rv && rv->tab()) ? rv->tab()->listViewLog : NULL;
+			if (cmd == "ping")
+				return "ok pong";
+			if (cmd == "state") {
+				if (!lv)
+					return "err no-listview";
+				QModelIndex cur = lv->currentIndex();
+				int curRow = cur.isValid() ? cur.row() : -1;
+				QString curSha = (curRow >= 0) ? lv->sha(curRow) : QString();
+				int totalRows = lv->model() ? lv->model()->rowCount() : 0;
+				return QString("{\"pid\":%1,\"rows\":%2,\"curRow\":%3,"
+				               "\"curSha\":\"%4\",\"filtered\":%5}")
+				       .arg(QCoreApplication::applicationPid())
+				       .arg(totalRows)
+				       .arg(curRow)
+				       .arg(CtrlSocket::jsonEscape(curSha))
+				       .arg(ActSearchAndFilter->isChecked() ? "true" : "false")
+				       .toUtf8();
+			}
+			if (cmd == "select") {
+				if (!lv || !lv->model() || arg.isEmpty())
+					return "err usage: select <sha>";
+				int targetRow = lv->row(arg);
+				if (targetRow < 0) {
+					int total = lv->model()->rowCount();
+					for (int r = 0; r < total; ++r) {
+						if (lv->sha(r).startsWith(arg, Qt::CaseInsensitive)) {
+							targetRow = r;
+							break;
+						}
+					}
+				}
+				if (targetRow < 0)
+					return "err not-found";
+				QModelIndex idx = lv->model()->index(targetRow, 0);
+				lv->clearSelection();
+				lv->setCurrentIndex(idx);
+				lv->scrollTo(idx, QAbstractItemView::PositionAtCenter);
+				return QString("ok %1 %2").arg(targetRow).arg(lv->sha(targetRow)).toUtf8();
+			}
+			if (cmd == "scroll") {
+				bool ok = false;
+				int targetRow = arg.toInt(&ok);
+				if (!lv || !ok || !lv->model() || targetRow < 0 || targetRow >= lv->model()->rowCount())
+					return "err usage: scroll <row>";
+				QModelIndex idx = lv->model()->index(targetRow, 0);
+				lv->clearSelection();
+				lv->setCurrentIndex(idx);
+				lv->scrollTo(idx, QAbstractItemView::PositionAtCenter);
+				return QString("ok %1 %2").arg(targetRow).arg(lv->sha(targetRow)).toUtf8();
+			}
+			if (cmd == "filter") {
+				if (!lv)
+					return "err no-listview";
+				if (ActSearchAndHighlight->isChecked())
+					ActSearchAndHighlight->setChecked(false);
+				if (arg.isEmpty()) {
+					if (ActSearchAndFilter->isChecked())
+						ActSearchAndFilter->setChecked(false);
+					lineEditFilter->setText(QString());
+				} else {
+					if (ActSearchAndFilter->isChecked())
+						ActSearchAndFilter->setChecked(false);
+					lineEditFilter->setText(arg);
+					ActSearchAndFilter->setChecked(true);
+				}
+				return "ok";
+			}
+			if (cmd == "snap") {
+				QString outPath = arg;
+				if (outPath == "~")
+					outPath = QDir::homePath();
+				else if (outPath.startsWith("~/"))
+					outPath = QDir::homePath() + outPath.mid(1);
+				if (outPath.isEmpty()) {
+					QString base = property("snapBase").toString();
+					if (base.isEmpty())
+						base = QString("/tmp/qgit-%1").arg(QCoreApplication::applicationPid());
+					int seq = property("snapSeq").toInt();
+					outPath = QString("%1-%2.png").arg(base).arg(seq, 4, 10, QLatin1Char('0'));
+					if (this->grab().save(outPath, "PNG")) {
+						setProperty("snapSeq", seq + 1);
+						return QString("ok %1").arg(outPath).toUtf8();
+					}
+					return QString("err save-failed %1").arg(outPath).toUtf8();
+				}
+				if (this->grab().save(outPath, "PNG"))
+					return QString("ok %1").arg(outPath).toUtf8();
+				return QString("err save-failed %1").arg(outPath).toUtf8();
+			}
+			if (cmd == "reload") {
+				refreshRepo(true);
+				return "ok";
+			}
+			if (cmd == "quit") {
+				keepDisabled = true;
+				QTimer::singleShot(0, this, SLOT(ActClose_activated()));
+				return "ok";
+			}
+			return "err unknown-cmd";
+		});
+		ctrl->start(ctrlEnv);
 	}
 	QObject::connect(this, &QObject::destroyed, []() {
 		if (s_snapWinCount > 0)
@@ -2672,6 +2781,8 @@ void MainImpl::closeEvent(QCloseEvent* ce) {
 #if defined(QGIT_ENABLE_SNAPSHOT) && !defined(Q_OS_WIN32)
 	if (QSocketNotifier* sn = findChild<QSocketNotifier*>("snapSockNotifier"))
 		sn->setEnabled(false);
+	if (CtrlSocket* ctrl = findChild<CtrlSocket*>("ctrlSocket"))
+		ctrl->setEnabled(false);
 	if (QTimer* vidTimer = findChild<QTimer*>("snapVidTimer")) {
 		if (vidTimer->isActive()) {
 			vidTimer->stop();
@@ -2737,6 +2848,7 @@ void MainImpl::closeEvent(QCloseEvent* ce) {
 	}
 	emit closeAllTabs();
 	delete rv;
+	rv = NULL;
 	QWidget::closeEvent(ce);
 }
 

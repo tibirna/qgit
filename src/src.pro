@@ -17,6 +17,8 @@ qgit_snapshot {
 	equals(SNAP_QT_OK, 1) {
 		CONFIG += c++11
 		DEFINES += QGIT_ENABLE_SNAPSHOT
+		HEADERS += ctrlsock.h
+		SOURCES += ctrlsock.cpp
 	} else {
 		warning("qgit_snapshot requires Qt >= 5.7; ignoring CONFIG+=qgit_snapshot")
 	}
