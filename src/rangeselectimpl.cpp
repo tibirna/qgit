@@ -171,13 +171,25 @@ void RangeSelectImpl::pushButtonOk_clicked() {
 
 		range->append(comboBoxTo->currentText());
 	}
-	// all stuff after "--" should go after range
-	if (lineEditOptions->text().contains("--")) {
-		QString tmp(lineEditOptions->text());
-		tmp.insert(tmp.indexOf("--"), *range + " ");
+	// all stuff after standalone "--" should go after range
+	QString tmp(lineEditOptions->text());
+	int sepPos = -1;
+	int searchFrom = 0;
+	while ((searchFrom = tmp.indexOf("--", searchFrom)) >= 0) {
+		bool leftOk = (searchFrom == 0 || tmp[searchFrom - 1].isSpace());
+		int after = searchFrom + 2;
+		bool rightOk = (after == tmp.size() || tmp[after].isSpace());
+		if (leftOk && rightOk) {
+			sepPos = searchFrom;
+			break;
+		}
+		searchFrom = after;
+	}
+	if (sepPos >= 0) {
+		tmp.insert(sepPos, *range + " ");
 		*range = tmp;
 	} else
-		range->prepend(lineEditOptions->text() + " ");
+		range->prepend(tmp + " ");
 
 	*range = range->trimmed();
 
